@@ -118,15 +118,15 @@ python -m audio2score input.wav -o out_dir --hand-split 60
 python -m audio2score input.wav -o out_dir --downbeat-method beatthis
 ```
 
-> 记谱已支持：四分三连音 / 五连音 / 六连音（自动检测，含八分三连音）；跨小节长音自动切成 tie；复合拍（6/8 等）自动识别分母（保守启发式，`--time-sig` 仍可手动覆盖）。
+> 记谱已支持：四分三连音 / 五连音 / 六连音（自动检测，含八分三连音）；跨小节长音自动切成 tie；复合拍（6/8 等）自动识别分母（保守启发式，`--time-sig` 仍可手动覆盖）；调性拼写（变调 / 借调感知）；量化支持到 32 分音符。
 
-### GUI
+### GUI（Godot，推荐）
 
-双击 `run_gui_example.bat`（先复制为本机 `run_gui.bat` 并改成本机 conda 路径），或直接：
+双击 `run_godot_gui.bat`（通用示例见 `run_gui_example.bat`，把 `GODOT=` 改成你的 Godot 4.7 路径）。
 
-```bash
-python gui.py
-```
+> 后端（audio2score 转谱引擎）由 Godot 前端自动拉起，无需手动开。功能：选音频 → 转谱 → 乐谱预览（MuseScore 渲染 PNG）、实时调参预览（改参数 1 秒级重记谱）、翻页 / 缩放 / 三种显示模式、打开 MuseScore。
+
+![Godot GUI](README.assets/Snipaste_2026-11-28_22-27-23.png)
 
 ### Python API
 
@@ -144,10 +144,11 @@ audio2score/
   audio.py       # 音频加载/重采样
   transcribe.py  # ByteDance AMT：音频 → MIDI
   tempo.py       # 速度/拍号/下拍检测
-  notation.py    # MIDI → MusicXML（量化/左右手分割/调号/拼写）
+  notation.py    # MIDI → MusicXML（量化/左右手分割/调号/拼写/连音/tie）
   pipeline.py    # 串联：音频 → MIDI → MusicXML
   cli.py         # 命令行入口（python -m audio2score）
-gui.py           # tkinter 图形界面
-run_gui_example.bat  # 双击启动 GUI（通用示例）
+  preview.py     # verovio 渲染 MusicXML → SVG（GUI 未用，可删）
+godot_gui/       # Godot 4 前端 GUI（推荐，见「使用」）
+run_gui_example.bat  # Godot GUI 启动示例（通用，GODOT 路径留空）
 README.md        # 说明
 ```
