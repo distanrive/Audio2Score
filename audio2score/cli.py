@@ -23,6 +23,8 @@ def main(argv=None):
                         "cluster (local k-means)")
     p.add_argument("--cluster-window", type=float, default=4.0,
                    help="cluster split window size in measures (default 4)")
+    p.add_argument("--downbeat-method", choices=["madmom", "beatthis"], default="madmom",
+                   help="beat/downbeat tracker: madmom (default) or beatthis")
     p.add_argument("--tempo", type=float, default=None, help="force BPM (else auto-detect)")
     p.add_argument("--time-sig", type=str, default=None,
                    help='time signature, e.g. "3/4" or "6/8" (else auto-detect simple meters)')
@@ -39,7 +41,7 @@ def main(argv=None):
             str(inp), out_dir, midi_only=args.midi_only, device=device,
             hand_split=args.hand_split, tempo=args.tempo, time_sig=args.time_sig,
             key_spec=args.key_spec, hand_split_method=args.hand_split_method,
-            cluster_window=args.cluster_window,
+            cluster_window=args.cluster_window, downbeat_method=args.downbeat_method,
         )
     except FileNotFoundError as e:
         print(e)

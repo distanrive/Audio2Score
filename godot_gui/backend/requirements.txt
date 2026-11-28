@@ -1,0 +1,4 @@
+# Backend extra deps. audio2score's own deps (torch / librosa / music21 / ...)
+# are managed by the Audio2Score project README, NOT here.
+websockets>=12.0   # WebSocket server (Godot <-> backend)
+Pillow>=9.0        # preview image downscale (optional; skipped if missing)

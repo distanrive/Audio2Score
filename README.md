@@ -25,7 +25,7 @@ conda create -n audio2score python=3.11 -y
 conda activate audio2score
 ```
 
-> 必须 3.11：`basic-pitch` 等老库不支持 3.12+。
+> 用 3.11 已验证；3.12 也可用（torch 2.8 有 cp312 wheel，`piano_transcription_inference` 无 3.12 移除模块）。本项目并未使用 `basic-pitch`。
 
 ### 2. PyTorch（GPU / CUDA 12.6）
 
@@ -42,7 +42,14 @@ pip install librosa                  # 自动带 scipy / numba / soundfile
 pip install pretty_midi
 pip install music21
 pip install madmom-infer               # 下拍检测（纯 numpy 的 madmom 重写，无编译）
+pip install beat-this                  # 可选：CPJKU 神经节拍/下拍跟踪（--downbeat-method beatthis）
 ```
+
+> ⚠️ `beat-this` 依赖 `torchaudio`，用 PyPI 直接装会**把 CUDA torch 换成 CPU 版**。若已装好 CUDA torch，装 beat-this 后务必重装 CUDA 栈：
+> ```bash
+> pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu126
+> ```
+> 本项目默认仍用 `madmom-infer`（下拍/拍号更准），beat-this 仅作 MIT 许可下的备选。
 
 ### 4. 钢琴转录模型（ByteDance）
 
@@ -58,13 +65,14 @@ pip install piano_transcription_inference
 %USERPROFILE%\piano_transcription_inference_data\note_F1=0.9677_pedal_F1=0.9186.pth
 ```
 
-下载地址（Zenodo）：
+下载地址（Zenodo，DOI `10.5281/zenodo.4034264`）：
 
 ```
-https://zenodo.org/record/4034264/files/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth?download=1
+https://zenodo.org/records/4034264/files/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth?download=1
 ```
 
-- 完整文件约 **172 MB**（代码要求 >160 MB 才判定完整）。
+- 完整文件 **171,966,578 字节**（≈164 MiB；代码要求 >160 MB 才判定完整）。
+- **权重 License：CC BY 4.0**（© Qiuqiang Kong et al.）。可随项目再分发，但须署名并附 license 链接；项目自有代码为 Apache 2.0，二者不冲突。
 
 #### 4.2 验证
 
@@ -84,6 +92,7 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available(), tor
 | 音域 | 88 键（A0=21 ~ C8=108） |
 | 帧率 | 100 fps |
 | 显存占用 | 峰值 ~357 MB（8GB 显存富余） |
+| 权重 License | CC BY 4.0（© Qiuqiang Kong et al.，Zenodo DOI `10.5281/zenodo.4034264`） |
 
 ## 使用
 
@@ -104,7 +113,12 @@ python -m audio2score input.wav -o out_dir --hand-split-method cluster --cluster
 
 # 左右手初始分界音（默认 60=C4；仅 dp 方法用，作初始先验）
 python -m audio2score input.wav -o out_dir --hand-split 60
+
+# 下拍跟踪器（默认 madmom；beatthis 为 MIT 许可备选，但下拍/拍号精度略低）
+python -m audio2score input.wav -o out_dir --downbeat-method beatthis
 ```
+
+> 记谱已支持：四分三连音 / 五连音 / 六连音（自动检测，含八分三连音）；跨小节长音自动切成 tie；复合拍（6/8 等）自动识别分母（保守启发式，`--time-sig` 仍可手动覆盖）。
 
 ### GUI
 

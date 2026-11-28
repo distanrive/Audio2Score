@@ -1,0 +1,46 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
+
+config_version=5
+
+[animation]
+
+compatibility/default_parent_skeleton_in_mesh_instance_3d=true
+
+[application]
+
+config/name="godot_gui"
+config/description="Audio2Score：Godot 前端 + Python 后端"
+run/main_scene="res://scenes/app.tscn"
+config/features=PackedStringArray("4.7")
+
+[autoload]
+
+; InstanceGuard 放最前：单实例开关是关闭的（默认允许多开），开着的时候越早退出越好。
+; 打开方式：命令行 --single-instance，或 [app] single_instance=true。
+InstanceGuard="*res://scripts/autoload/instance_guard.gd"
+ThemeManager="*res://scripts/autoload/theme_manager.gd"
+NetClient="*res://scripts/autoload/net_client.gd"
+AppShell="*res://scripts/autoload/app_shell.gd"
+BackendLauncher="*res://scripts/autoload/backend_launcher.gd"
+
+[backend]
+
+python="C:/Users/YH/.conda/envs/audio2score/python.exe"
+script="res://backend/main.py"
+autostart=true
+kill_on_exit=true
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=800
+
+[rendering]
+
+environment/defaults/default_clear_color=Color(0.957, 0.961, 0.969, 1)

@@ -10,12 +10,18 @@ from .notation import midi_to_musicxml
 
 def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=False,
                         device=None, hand_split=60, tempo=None, time_sig=None,
-                        key_spec=None, hand_split_method="dp", cluster_window=4.0):
+                        key_spec=None, hand_split_method="dp", cluster_window=4.0,
+                        downbeat_method="madmom"):
     """Transcribe ``audio_path`` to MIDI and/or MusicXML.
 
     By default both files are kept. ``midi_only=True`` skips MusicXML;
     ``musicxml_only=True`` keeps only MusicXML (the intermediate MIDI is
     deleted). Returns a dict of generated paths plus ``tempo``.
+
+    ``downbeat_method`` picks the beat/downbeat tracker: ``"madmom"`` (default,
+    madmom-infer RNN + DBN) or ``"beatthis"`` (CPJKU neural tracker, MIT). On
+    the project's test pieces madmom-infer's downbeats/tempo are more accurate,
+    so it stays the default; ``beatthis`` is available for MIT-clean deployment.
     """
     audio_path = Path(audio_path)
     out_dir = Path(out_dir)
@@ -32,13 +38,17 @@ def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=F
         result["midi"] = str(midi_path)
     if not midi_only:
         y, sr = audio_utils.load_audio(str(audio_path))
-        # downbeat detection needs 44.1kHz (madmom-infer hard-codes it)
+        # downbeat detection needs 44.1kHz (madmom-infer hard-codes it); BeatThis
+        # resamples internally so it also accepts 44.1k.
         y44, _ = audio_utils.load_audio(str(audio_path), target_sr=44100)
-        downbeats, beats_per_bar, madmom_tempo = tempo_utils.detect_downbeats(y44, 44100, bpm)
-        # madmom's beat tracker is more reliable than AMT/librosa; use its tempo
-        # to correct double/half-tempo mis-detections (e.g. 79 bpm -> 158).
-        if madmom_tempo is not None:
-            bpm = float(madmom_tempo)
+        if downbeat_method == "beatthis":
+            downbeats, beats_per_bar, detected_tempo = tempo_utils.detect_downbeats_beatthis(y44, 44100)
+        else:
+            downbeats, beats_per_bar, detected_tempo = tempo_utils.detect_downbeats(y44, 44100, bpm)
+        # the beat tracker's tempo is more reliable than AMT/librosa; use it to
+        # correct double/half-tempo mis-detections (e.g. 79 bpm -> 158).
+        if detected_tempo is not None:
+            bpm = float(detected_tempo)
             result["tempo"] = bpm
         xml_path = out_dir / f"{stem}.musicxml"
         midi_to_musicxml(str(midi_path), str(xml_path), audio=y, sr=sr,

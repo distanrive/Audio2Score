@@ -1,6 +1,28 @@
 @echo off
-rem Audio2Score GUI 启动示例（通用，不含个人用户名）。
-rem 用法：复制本文件为 run_gui.bat，把 pythonw 路径改成你自己 conda 环境的路径即可。
-rem 默认假设 conda 装在用户目录（%USERPROFILE%\.conda）。
-cd /d "%~dp0"
-start "" "%USERPROFILE%\.conda\envs\audio2score\pythonw.exe" gui.py
+REM ============================================================
+REM Audio2Score Godot GUI launcher
+REM
+REM The backend does NOT need to be started manually: Godot will
+REM auto-start the Python backend (audio2score conda env) from the
+REM [backend] section in godot_gui/project.godot when it cannot connect.
+REM
+REM Open the Godot editor instead:  run_godot_gui.bat -e
+REM ============================================================
+
+set "GODOT="
+set "PROJECT=%~dp0godot_gui"
+
+if not exist "%GODOT%" (
+    echo [ERROR] Godot not found: %GODOT%
+    echo         Edit the GODOT variable in this script to point to your Godot 4.7 exe.
+    pause
+    exit /b 1
+)
+if not exist "%PROJECT%\project.godot" (
+    echo [ERROR] Project not found: %PROJECT%\project.godot
+    pause
+    exit /b 1
+)
+
+start "" "%GODOT%" --path "%PROJECT%" %*
+exit /b 0

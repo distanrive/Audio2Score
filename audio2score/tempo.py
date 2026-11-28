@@ -137,3 +137,91 @@ def _downbeat_separation(act, beats, fps=100):
     a_db = float(act[idx(dbs), 1].mean())
     a_non = float(act[idx(non), 1].mean())
     return a_db / max(a_non, 1e-9)
+
+
+def detect_downbeats_beatthis(audio, sr):
+    """Detect downbeat times [s], beats-per-bar and tempo via BeatThis.
+
+    BeatThis (CPJKU, ISMIR 2024) is a neural beat/downbeat tracker -- MIT license
+    (code + weights, unlike madmom's CC BY-NC-SA weights), installs cleanly on
+    Python 3.11 / numpy 2, and resamples any input sample rate internally (no
+    44.1 kHz hard-code). Returns ``(downbeats, beats_per_bar, tempo)``; on
+    failure returns ``(empty, None, None)`` so the caller falls back to
+    madmom-infer / librosa.
+    """
+    try:
+        import torch as _torch
+        from beat_this.inference import Audio2Beats
+    except Exception:
+        return np.empty(0), None, None
+    try:
+        device = "cuda" if _torch.cuda.is_available() else "cpu"
+        a2b = Audio2Beats(checkpoint_path="final0", device=device)
+        beats, downbeats = a2b(audio, sr)
+        beats = np.asarray(beats, dtype=float)
+        downbeats = np.asarray(downbeats, dtype=float)
+    except Exception:
+        return np.empty(0), None, None
+    if downbeats.size < 2:
+        return np.empty(0), None, None
+
+    bpb = _beats_per_bar(beats, downbeats)
+    if downbeats.size >= 3:
+        measure_period = float(np.polyfit(np.arange(len(downbeats)), downbeats, 1)[0])
+        tempo = 60.0 * bpb / measure_period if measure_period > 0 else None
+    else:
+        ibi = np.diff(beats)
+        tempo = 60.0 / float(np.median(ibi)) if len(ibi) else None
+    return downbeats, bpb, tempo
+
+
+def _beats_per_bar(beats, downbeats):
+    """Median number of beats between consecutive downbeats (rounded to int)."""
+    counts = []
+    for i in range(len(downbeats) - 1):
+        c = int(np.sum((beats >= downbeats[i] - 1e-6) & (beats < downbeats[i + 1] - 1e-6)))
+        if c > 0:
+            counts.append(c)
+    if not counts:
+        return 4
+    return int(round(float(np.median(counts))))
+
+
+def detect_compound(onsets, downbeats, bpb, tempo):
+    """Best-effort compound-meter (denominator 8) detection.
+
+    Reconstructs beat positions from the downbeats and tests whether note onsets
+    cluster at 1/3 and 2/3 of a beat (triplet / compound subdivision) rather
+    than at 1/2 (simple / duple). Conservative: returns True only when the
+    triplet subdivision clearly dominates, so it should not fire on simple
+    meters. Not validated on a real 6/8 sample; ``--time-sig 6/8`` remains the
+    reliable path (and always overrides).
+    """
+    if downbeats is None or len(downbeats) < 2 or not tempo or not bpb:
+        return False
+    onsets = np.asarray(onsets, dtype=float)
+    downbeats = np.asarray(downbeats, dtype=float)
+    beat_starts = []
+    for i in range(len(downbeats) - 1):
+        t0, t1 = downbeats[i], downbeats[i + 1]
+        step = (t1 - t0) / bpb
+        for j in range(bpb):
+            beat_starts.append(t0 + j * step)
+    beat_starts = np.asarray(beat_starts)
+    if len(beat_starts) < 8:
+        return False
+    fracs = []
+    for o in onsets:
+        idx = int(np.searchsorted(beat_starts, o, side="right")) - 1
+        if idx < 0 or idx >= len(beat_starts) - 1:
+            continue
+        span = beat_starts[idx + 1] - beat_starts[idx]
+        if span <= 1e-9:
+            continue
+        fracs.append((o - beat_starts[idx]) / span)
+    if len(fracs) < 16:
+        return False
+    fracs = np.asarray(fracs)
+    triplet = ((np.abs(fracs - 1 / 3) < 0.12) | (np.abs(fracs - 2 / 3) < 0.12)).mean()
+    duple = (np.abs(fracs - 0.5) < 0.12).mean()
+    return triplet > 0.30 and triplet > 2.0 * duple

@@ -7,3 +7,4 @@ run_gui.bat
 *.musicxml
 *.mscz
 CLAUDE.md
+run_godot_gui.bat

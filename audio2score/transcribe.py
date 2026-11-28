@@ -22,7 +22,7 @@ DEFAULT_CHECKPOINT = (
     Path.home() / "piano_transcription_inference_data" / "note_F1=0.9677_pedal_F1=0.9186.pth"
 )
 CHECKPOINT_URL = (
-    "https://zenodo.org/record/4034264/files/"
+    "https://zenodo.org/records/4034264/files/"
     "CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth?download=1"
 )
 

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import pretty_midi
-from music21 import chord, clef, expressions, instrument, key, layout, meter, note, stream, tie, tempo as tempo_mark
+from music21 import chord, clef, expressions, instrument, key, layout, metadata, meter, note, stream, tie, tempo as tempo_mark
 
 from . import tempo as tempo_utils
 
@@ -30,6 +30,11 @@ _MAJOR_KEY = {0: "C", 1: "Db", 2: "D", 3: "Eb", 4: "E", 5: "F",
               6: "F#", 7: "G", 8: "Ab", 9: "A", 10: "Bb", 11: "B"}
 _MINOR_KEY = {0: "c", 1: "c#", 2: "d", 3: "eb", 4: "e", 5: "f",
               6: "f#", 7: "g", 8: "g#", 9: "a", 10: "bb", 11: "b"}
+
+# A note onset within this many seconds *before* the first downbeat is treated as
+# being on the downbeat (AMT + madmom both quantize to ~10 ms frames, so a note
+# can land a couple ms early); anything earlier is a real pickup/anacrusis.
+_PICKUP_EPS = 0.05
 
 
 def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60,
@@ -73,41 +78,56 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
     numerator, denominator = _parse_time_sig(time_sig) if time_sig is not None \
         else tempo_utils.detect_meter(onsets, bpm)
     # madmom's downbeat tracker is more reliable than onset autocorrelation for
-    # the meter numerator; correct octave mis-detections (e.g. 8/4 -> 4/4)
-    if beats_per_bar is not None and 2 <= beats_per_bar <= 12:
+    # the meter numerator; correct octave mis-detections (e.g. 8/4 -> 4/4).
+    # Only applies in *auto* mode: an explicit --time-sig (CLI) / 拍号 (GUI) must
+    # win over the detected beats-per-bar.
+    if time_sig is None and beats_per_bar is not None and 2 <= beats_per_bar <= 12:
         numerator = int(beats_per_bar)
+
+    # compound meter (6/8 etc.): auto-set denominator 8 when onsets subdivide the
+    # beat in triplets (best-effort; --time-sig always overrides). Manual override
+    # stays reliable for 9/8 / 12/8 where the beat count is ambiguous.
+    if time_sig is None and downbeats is not None and len(downbeats) >= 2:
+        if tempo_utils.detect_compound(onsets, downbeats, numerator, bpm):
+            denominator = 8
 
     # key signature
     ks = _resolve_key(key_spec) if key_spec is not None \
         else _estimate_key_signature([e[2] for e in raw_events], [e[1] - e[0] for e in raw_events])
 
-    # downbeat alignment: shift the time axis so the first downbeat lands on a
-    # measure boundary. A pickup/anacrusis before it then leaves leading rests
-    # in the first measure (correct bars, no lost notes); a true pickup measure
-    # via Measure.paddingLeft could replace this later.
-    shift_sec = 0.0
+    # Downbeat alignment + tempo-drift/rubato re-anchor. The downbeats define the
+    # measure boundaries: warp each event through a piecewise-linear map that
+    # sends downbeat ``db[k]`` to grid time ``k*measure_sec``, so a note on a
+    # downbeat always lands exactly on a measure boundary and the first downbeat
+    # becomes measure 1 beat 1 (time 0). This also cancels tempo drift / rubato
+    # (a single constant tempo can't align downbeats over a long piece: a ~1%
+    # tempo error accumulates into several beats of drift, pushing notes off
+    # measure boundaries). The constant-tempo grid below then only subdivides
+    # *within* a measure.
     beat_len = 60.0 / bpm
     measure_sec = numerator * beat_len
-    if downbeats is not None and len(downbeats):
-        t0 = float(downbeats[0])
-        n = int(t0 / measure_sec)          # floor for positive values
-        offset = t0 - n * measure_sec
-        if offset > 0.5 * beat_len:        # downbeat off the measure grid => pickup
-            shift_sec = (n + 1) * measure_sec - t0
-            raw_events = [(e[0] + shift_sec, e[1] + shift_sec, e[2], e[3])
-                          for e in raw_events if e[1] + shift_sec > 0.0]
-
-    # Tempo drift / rubato: a single constant tempo can't align the *downbeats*
-    # to a fixed grid over a long piece (a ~1% tempo error accumulates into
-    # several beats of drift, pushing notes off measure boundaries). Re-anchor
-    # every measure onto the grid: warp each event through a piecewise-linear
-    # map keyed to the downbeats, so a note on a downbeat always lands on a
-    # measure boundary. The constant-tempo grid below then only subdivides
-    # *within* a measure.
     if downbeats is not None and len(downbeats) >= 2:
-        raw_events = _warp_to_grid(raw_events,
-                                   np.asarray(downbeats, dtype=float) + shift_sec,
+        raw_events = _warp_to_grid(raw_events, np.asarray(downbeats, dtype=float),
                                    measure_sec)
+        # A pickup (anacrusis) before the first downbeat warps to negative time;
+        # shift the whole score forward by whole measures so it sits in a leading
+        # measure (downbeats stay on measure boundaries, leading rests fill the
+        # gap). A note within _PICKUP_EPS before the downbeat is really *on* it
+        # (frame-resolution jitter), so clamp that to 0 instead. A true pickup
+        # measure via Measure.paddingLeft could replace this.
+        min_start = min(e[0] for e in raw_events)
+        if min_start < -_PICKUP_EPS:
+            n_lead = math.ceil(-min_start / measure_sec)
+            raw_events = [(e[0] + n_lead * measure_sec, e[1] + n_lead * measure_sec,
+                           e[2], e[3]) for e in raw_events]
+        else:
+            raw_events = [(max(0.0, e[0]), max(0.0, e[1]), e[2], e[3])
+                          for e in raw_events if e[1] > 0.0]
+
+    # local key per measure for tonal spelling (modulation-aware). The written key
+    # signature stays the global ``ks``; each note is spelled against its own
+    # measure's key so a modulated passage reads correctly.
+    local_keys = _estimate_local_keys(raw_events, measure_sec)
 
     # adaptive quantization grid: sixteenths where the music actually has them,
     # else eighths (a fixed eighth grid merges sixteenths at slow tempi, e.g.
@@ -127,11 +147,14 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
     typical_sec = float(np.median(_gaps)) if len(_gaps) else max_dur_sec
 
     measure_grid = numerator * subdiv
+    measure_ql = numerator * 4.0 / denominator
 
     def process(hand_events):
+        tie_info = _tie_candidates(hand_events, measure_sec, grid_sec, max_dur_sec)
         clipped = _clip_offsets(hand_events, max_dur_sec, grid_sec, typical_sec, measure_grid)
-        triplet_map = _detect_triplets(clipped, beat_len, subdiv)
-        return _chord_merge(_quantize(clipped, bpm, subdiv, triplet_map))
+        tuplet_map = _detect_tuplets(clipped, beat_len, subdiv)
+        chords = _chord_merge(_quantize(clipped, bpm, subdiv, tuplet_map))
+        return _apply_ties(chords, tie_info, beat_len, subdiv, measure_ql)
 
     if hand_split_method == "cluster":
         rh_raw, lh_raw = _split_hands_cluster_local(raw_events, cluster_window * measure_sec)
@@ -141,12 +164,13 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
     lh = process(lh_raw)
 
     # 踏板已禁用（AMT 踏板抖动噪声大、踩点不落音符、位置不可靠，待重写后再开）
-    # pedal_events = [(cc.time + shift_sec, cc.value) for inst in pm.instruments
+    # pedal_events = [(cc.time, cc.value) for inst in pm.instruments
     #                 for cc in inst.control_changes if cc.number == 64]
     # pedal_segments = _pedal_segments(pedal_events, bpm, subdiv=subdiv) if pedal_events else []
     pedal_segments = []
 
-    score = _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments)
+    score = _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments,
+                            local_keys, measure_ql, Path(midi_path).stem)
     score.write("musicxml", fp=str(out_path))
     _strip_pedal_numbers(str(out_path))
     return str(out_path)
@@ -314,10 +338,12 @@ def _split_hands_cluster_local(events, window_sec):
 def _warp_to_grid(events, db, measure_sec):
     """Re-anchor ``events`` onto a uniform grid keyed to the downbeats ``db``.
 
-    Maps downbeat ``db[k]`` to grid time ``db[0] + k*measure_sec``, piecewise
-    linear between consecutive downbeats, so tempo drift / rubato between
-    downbeats is cancelled -- a note on a downbeat always lands on a measure
-    boundary. Outside ``[db[0], db[-1]]`` (pickup / tail) it extrapolates by the
+    Maps downbeat ``db[k]`` to grid time ``k*measure_sec``, piecewise linear
+    between consecutive downbeats, so tempo drift / rubato between downbeats is
+    cancelled -- a note on a downbeat always lands on a measure boundary. The
+    first downbeat ``db[0]`` maps to time 0 (measure 1 beat 1); notes before it
+    (a pickup/anacrusis) map to negative time and are shifted forward by whole
+    measures by the caller. Outside ``[db[0], db[-1]]`` it extrapolates by the
     boundary measure's tempo.
     """
 
@@ -325,12 +351,12 @@ def _warp_to_grid(events, db, measure_sec):
         k = int(np.searchsorted(db, t, side="right")) - 1
         if k < 0:  # pickup before the first downbeat
             span = db[1] - db[0]
-            return db[0] + (t - db[0]) / span * measure_sec
+            return (t - db[0]) / span * measure_sec
         if k >= len(db) - 1:  # tail after the last downbeat
             span = db[-1] - db[-2]
-            return db[0] + (len(db) - 1 + (t - db[-1]) / span) * measure_sec
+            return (len(db) - 1 + (t - db[-1]) / span) * measure_sec
         frac = (t - db[k]) / (db[k + 1] - db[k])
-        return db[0] + (k + frac) * measure_sec
+        return (k + frac) * measure_sec
 
     return [(t_to_grid(s), t_to_grid(e), p, v) for s, e, p, v in events]
 
@@ -377,17 +403,25 @@ def _clip_offsets(events, max_dur_sec, grid_sec, typical_sec=None, measure_grid=
 
 
 def _detect_subdiv(raw_events, bpm):
-    """Choose the quantization grid: 2 (eighths) or 4 (sixteenths).
+    """Choose the quantization grid: 2 (eighths), 4 (sixteenths) or 8 (32nds).
 
     Sixteenths are needed when a non-negligible share of inter-onset gaps is
     clearly shorter than an eighth note (i.e. around a sixteenth). Those are
-    exactly the gaps an eighth-note grid would merge at slow tempi.
+    exactly the gaps an eighth-note grid would merge at slow tempi. 32nds are
+    rare (mostly ornaments) and only warrant the finest grid when several appear
+    together.
     """
     onsets = sorted({round(e[0], 4) for e in raw_events})
     if len(onsets) < 2:
         return 2
     beat = 60.0 / bpm
     gaps = np.diff(onsets)
+    # 32nd notes: a 32nd gap is ~beat/8. Checked on the raw gaps (before the
+    # chord filter) because a 32nd is only ~1.3x a chord-artifact gap; require
+    # >=3 gaps (a 4-note run) to avoid AMT near-duplicate artifacts.
+    n_32 = int(np.sum((gaps > beat * 0.1) & (gaps < beat * 0.18)))
+    if n_32 >= 3:
+        return 8
     # drop near-simultaneous (chord) artifacts and unmusically long silences
     gaps = gaps[(gaps > beat * 0.15) & (gaps < beat * 1.5)]
     if gaps.size == 0:
@@ -405,52 +439,77 @@ def _detect_subdiv(raw_events, bpm):
     return 4 if n_16 >= 2 else 2
 
 
-def _detect_triplets(events, beat_len, subdiv):
-    """Find 3-note groups with ~1/3-beat onset gaps (eighth-note triplets).
+# Tuplet specs: (n_notes, n_beats, gap_lo, gap_hi). A tuplet is n notes in the
+# time of m beats, so each note lasts m/n beats and consecutive onsets are m/n
+# beats apart. gap_lo/gap_hi are the tolerance window (in beats) around m/n,
+# chosen to avoid the binary grid (1/2, 1/4, ...) and each other. Ordered
+# longest-first so a full quintuplet/sextuplet run is claimed before a sub-run
+# that a shorter tuplet could also match.
+_TUPLETS = [
+    (6, 1, 0.145, 0.19),    # sextuplet: 6 in 1 beat (gap 1/6)
+    (5, 1, 0.185, 0.215),   # quintuplet: 5 in 1 beat (gap 1/5)
+    (5, 2, 0.37, 0.43),     # quintuplet: 5 in 2 beats (gap 2/5)
+    (3, 1, 0.28, 0.42),     # eighth-note triplet: 3 in 1 beat (gap 1/3)
+    (3, 2, 0.62, 0.72),     # quarter-note triplet: 3 in 2 beats (gap 2/3)
+]
 
-    Returns ``{rounded_onset_sec -> quantized_ql}`` for every triplet note. The
-    onset is the *warped* grid-time (in seconds); the value is the note's QL
-    position on a 1/3 grid anchored at the nearest subdiv position. A binary
-    grid (8th/16th) can't represent 1/3, so these are split out before the
-    regular quantization snaps them to 1/4 or 1/2.
+
+def _detect_tuplets(events, beat_len, subdiv):
+    """Detect equal-note tuplets (eighth/quarter triplets, quintuplets, sextuplets).
+
+    Returns ``{rounded_onset_sec -> (quantized_ql, dur_ql)}`` for every tuplet
+    note. The onset is the *warped* grid-time (in seconds); ``quantized_ql`` is
+    the note's QL position anchored at the nearest ``subdiv`` grid position and
+    stepping by ``m/n``; ``dur_ql`` is the exact ``m/n`` quarter-length. Both use
+    exact fractions (not rounded) -- rounding 1/3 to 0.3333 makes music21 treat
+    the duration as 'inexpressible'. A binary grid (8th/16th) can't represent
+    these, so they are split out before regular quantization snaps them to 1/4
+    or 1/2.
     """
     distinct = sorted({round(e[0], 4) for e in events})
     if len(distinct) < 3:
         return {}
     gaps = np.diff(distinct) / beat_len
     result = {}
-    i = 0
-    while i < len(gaps) - 1:
-        if 0.28 <= gaps[i] <= 0.42 and 0.28 <= gaps[i + 1] <= 0.42:
-            anchor_ql = round(distinct[i] / beat_len * subdiv) / subdiv
-            for k in range(3):
-                # exact 1/3 fraction (not rounded) -- music21 needs the exact
-                # value to recognise it as a triplet ('inexpressible' otherwise)
-                result[round(distinct[i + k], 4)] = anchor_ql + k / 3.0
-            i += 3
-        else:
-            i += 1
+    used = set()
+    for n, m, lo, hi in sorted(_TUPLETS, key=lambda s: -s[0]):
+        i = 0
+        while i <= len(distinct) - n:
+            idxs = range(i, i + n)
+            if any(j in used for j in idxs):
+                i += 1
+                continue
+            gs = gaps[i:i + n - 1]
+            if all(lo <= g <= hi for g in gs):
+                anchor_ql = round(distinct[i] / beat_len * subdiv) / subdiv
+                for k in range(n):
+                    key = round(distinct[i + k], 4)
+                    # exact m/n fraction (not rounded) -- see docstring
+                    result[key] = (anchor_ql + k * (m / n), m / n)
+                    used.add(i + k)
+                i += n
+            else:
+                i += 1
     return result
 
 
-def _quantize(events, bpm, subdiv=2, triplet_map=None):
+def _quantize(events, bpm, subdiv=2, tuplet_map=None):
     """Snap (start, end, pitch, vel) to the subdiv grid, in quarter-length units.
 
-    Notes whose onset is in ``triplet_map`` (from :func:`_detect_triplets`) are
-    placed on a 1/3 grid instead, so an eighth-note triplet is written as three
-    equal 1/3-quarter notes (music21 then emits the tuplet).
+    Notes whose onset is in ``tuplet_map`` (from :func:`_detect_tuplets`) are
+    placed on the tuplet grid instead, so an eighth-note triplet is written as
+    three equal 1/3-quarter notes (music21 then emits the tuplet).
     """
     beat_len = 60.0 / bpm
     grid = beat_len / subdiv
-    triplet_map = triplet_map or {}
+    tuplet_map = tuplet_map or {}
     out = []
     for start, end, pitch, _vel in events:
         key = round(start, 4)
-        if key in triplet_map:
-            # triplet note: exact 1/3 position and length (rounding 1/3 to
+        if key in tuplet_map:
+            # tuplet note: exact fractional position and length (rounding 1/3 to
             # 0.3333 makes music21 treat the duration as 'inexpressible')
-            onset_ql = triplet_map[key]
-            dur_ql = 1.0 / 3.0
+            onset_ql, dur_ql = tuplet_map[key]
         else:
             onset_ql = round(start / grid) * grid / beat_len
             offset_ql = round(end / grid) * grid / beat_len
@@ -481,6 +540,30 @@ def _estimate_key_signature(pitches, durs):
     return k.sharps
 
 
+def _estimate_local_keys(raw_events, measure_sec):
+    """Estimate a local key (sharps) per measure via a sliding window.
+
+    Returns a list of length ``n_measures``; entry ``i`` is the sharps count for
+    measure ``i``'s key, or ``None`` when that measure has too few notes to
+    estimate. The caller spells each note with its own measure's key (falling
+    back to the global key), which lets a modulated passage be spelled correctly
+    even though the score's written key signature stays the global one. A window
+    of this measure ± one measure smooths the estimate.
+    """
+    if not raw_events:
+        return []
+    max_end = max(e[1] for e in raw_events)
+    n_measures = int(max_end // measure_sec) + 1
+    keys = []
+    for mi in range(n_measures):
+        lo, hi = mi * measure_sec, (mi + 1) * measure_sec
+        win_lo, win_hi = max(0.0, lo - measure_sec), hi + measure_sec
+        sel = [(e[2], max(e[1] - e[0], 1e-6)) for e in raw_events if win_lo <= e[0] < win_hi]
+        keys.append(_estimate_key_signature([p for p, _ in sel], [d for _, d in sel])
+                    if len(sel) >= 4 else None)
+    return keys
+
+
 def _chord_merge(qevents):
     """Merge simultaneous notes (same quantized onset) into chords."""
     d = {}
@@ -495,11 +578,82 @@ def _chord_merge(qevents):
     return items
 
 
-def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None):
-    score = stream.Score()
+def _tie_candidates(events, measure_sec, grid_sec, max_dur_sec):
+    """Find notes that should be tied across a barline.
 
-    rh_ps, rh_notes = _make_part_staff(rh, ks, numerator, denominator, bpm, clef.TrebleClef())
-    lh_ps, lh_notes = _make_part_staff(lh, ks, numerator, denominator, bpm, clef.BassClef())
+    Returns ``{grid_idx: correct_end_sec}`` for notes whose offset runs past the
+    next barline and whose next same-hand onset is at/after that barline. These
+    are exactly the notes :func:`_clip_offsets` truncates at the barline (losing
+    their tail); instead of dropping the tail, the caller splits them into a tied
+    pair. A note whose next same-hand onset lands *before* the barline is not a
+    candidate -- ``_clip_offsets`` already caps it there, so it never crosses.
+
+    ``correct_end_sec`` is the true held end capped at the next onset and at one
+    measure (``max_dur_sec``), so the tied continuation never overlaps the next
+    note. Keys are quantization grid indices (``round(start / grid_sec)``) so
+    they match the grid indices :func:`_quantize` produces.
+    """
+    events = sorted(events, key=lambda e: e[0])
+    onsets = sorted(set(round(e[0], 4) for e in events))
+    ties = {}
+    for start, end, pitch, vel in events:
+        nxt_bar = math.ceil((start + 1e-9) / measure_sec) * measure_sec
+        if end <= nxt_bar + 1e-9:
+            continue  # does not cross the barline
+        nxt = next((o for o in onsets if o > start + 1e-9), None)
+        if nxt is not None and nxt < nxt_bar - 1e-9:
+            continue  # a next note starts before the barline -> cap there, no tie
+        correct_end = min(end, start + max_dur_sec)
+        if nxt is not None:
+            correct_end = min(correct_end, nxt)
+        if correct_end <= nxt_bar + 1e-9:
+            continue  # after capping it no longer crosses
+        key = round(start / grid_sec)  # quantization grid index (matches _quantize)
+        ties[key] = max(ties.get(key, correct_end), correct_end)
+    return ties
+
+
+def _apply_ties(chords, tie_info, beat_len, subdiv, measure_ql):
+    """Split tie-candidate chords at the barline into tied (start/stop) segments.
+
+    ``chords`` is a list of ``(onset_ql, dur_ql, [pitches])``; the output appends
+    a tie mark (``None`` / ``'start'`` / ``'stop'``) so the engraver joins the
+    two halves with a tie. A continuation shorter than one grid step is dropped.
+    """
+    grid = beat_len / subdiv
+    min_ql = 1.0 / subdiv
+    out = []
+    for onset, dur, pitches in chords:
+        key = round(onset * subdiv)  # quantization grid index (matches _tie_candidates)
+        if key not in tie_info:
+            out.append((onset, dur, pitches, None))
+            continue
+        full_end_ql = round(tie_info[key] / grid) * grid / beat_len
+        nxt_bar_ql = math.ceil((onset + 1e-9) / measure_ql) * measure_ql
+        first_dur = nxt_bar_ql - onset
+        rest_dur = full_end_ql - nxt_bar_ql
+        if first_dur <= 1e-9 or rest_dur < min_ql:
+            out.append((onset, dur, pitches, None))  # keep the truncated note, no tie
+        else:
+            out.append((onset, first_dur, pitches, "start"))
+            out.append((nxt_bar_ql, rest_dur, pitches, "stop"))
+    return out
+
+
+def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None,
+                    local_keys=None, measure_ql=None, title=None):
+    score = stream.Score()
+    # 标题：去掉 music21 默认的 "Music21 Fragment"，用音频文件名（预览图 / MuseScore 里显示）
+    if title:
+        md = metadata.Metadata()
+        md.movementName = title
+        md.composer = ""
+        score.insert(0, md)
+
+    rh_ps, rh_notes = _make_part_staff(rh, ks, numerator, denominator, bpm,
+                                       clef.TrebleClef(), local_keys, measure_ql)
+    lh_ps, lh_notes = _make_part_staff(lh, ks, numerator, denominator, bpm,
+                                       clef.BassClef(), local_keys, measure_ql)
 
     if pedal_segments:
         _add_pedals(lh_ps, lh_notes, pedal_segments, numerator * 4.0 / denominator)
@@ -525,10 +679,13 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
     return score
 
 
-def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj):
+def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
+                     local_keys=None, measure_ql=None):
     """Build a flat PartStaff (notes at global offsets) plus its note objects.
 
     ``makeMeasures`` is applied by the caller so pedal marks can be added first.
+    Each note is spelled with the local key of its measure when available, else
+    the global ``ks``.
     """
     ps = stream.PartStaff()
     ps.partName = "Piano"
@@ -541,8 +698,9 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj):
     ps.insert(0, key.KeySignature(ks))
 
     notes = []
-    for onset, dur, pitches in events:
-        n = _make_note(pitches, dur, ks)
+    for onset, dur, pitches, tie_mark in events:
+        spell_ks = _local_key_at(onset, ks, local_keys, measure_ql)
+        n = _make_note(pitches, dur, spell_ks, tie_mark)
         ps.insert(onset, n)
         notes.append((onset, n))
 
@@ -678,15 +836,44 @@ def _spell_note(midi, ks):
     return None
 
 
-def _make_note(pitches, qlen, ks=0):
+def _local_key_at(onset, ks, local_keys, measure_ql):
+    """Key (sharps) to spell a note at ``onset`` (quarter-lengths).
+
+    Uses the local key of the note's measure when it is confident (the same
+    non-global key persists in a neighbouring measure), else the global ``ks``.
+    The persistence check avoids single-measure estimate jitter flipping a note's
+    spelling.
+    """
+    if not local_keys or measure_ql is None:
+        return ks
+    mi = int(onset // measure_ql)
+    n = len(local_keys)
+    if not (0 <= mi < n):
+        return ks
+    k = local_keys[mi]
+    if k is None or k == ks:
+        return ks
+    prev = local_keys[mi - 1] if mi > 0 else None
+    nxt = local_keys[mi + 1] if mi < n - 1 else None
+    if (prev is not None and prev == k) or (nxt is not None and nxt == k):
+        return k
+    return ks
+
+
+def _make_note(pitches, qlen, ks=0, tie_mark=None):
     if len(pitches) == 1:
         name = _spell_note(int(pitches[0]), ks)
         n = note.Note(name) if name else note.Note(midi=int(pitches[0]))
+        if tie_mark:
+            n.tie = tie.Tie(tie_mark)
     else:
         c = chord.Chord()
         for p in sorted(pitches):
             name = _spell_note(int(p), ks)
             c.add(note.Note(name) if name else note.Note(midi=int(p)))
         n = c
+        if tie_mark:
+            for nn in c.notes:
+                nn.tie = tie.Tie(tie_mark)
     n.quarterLength = qlen
     return n
