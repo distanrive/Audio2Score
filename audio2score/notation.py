@@ -689,9 +689,16 @@ def _estimate_local_keys(raw_events, measure_sec, global_sharps=0):
         lo, hi = mi * measure_sec, (mi + 1) * measure_sec
         win_lo, win_hi = max(0.0, lo - measure_sec), hi + measure_sec
         sel = [(e[2], max(e[1] - e[0], 1e-6)) for e in raw_events if win_lo <= e[0] < win_hi]
-        keys.append(_estimate_key_signature([p for p, _ in sel], [d for _, d in sel],
-                                            prefer=prefer)
-                    if len(sel) >= 4 else None)
+        est = (_estimate_key_signature([p for p, _ in sel], [d for _, d in sel],
+                                       prefer=prefer)
+               if len(sel) >= 4 else None)
+        # Modulation sanity: a real local key is within a tritone (7 fifths) of the
+        # global key. Anything farther is almost certainly a wrong estimate (e.g. a
+        # D-flat passage read as F# major), so fall back to the global key rather
+        # than mis-spell a whole passage.
+        if est is not None and abs(est - global_sharps) > 7:
+            est = None
+        keys.append(est)
     return keys
 
 
@@ -849,6 +856,51 @@ def _split_at_half_bar(events, measure_ql, min_ql):
     return out
 
 
+def _rebeam_eighths_44(part):
+    """Re-beam 8th notes in 4/4 into half-bar groups (4+4).
+
+    music21's default beaming groups 8ths per beat (2+2+2+2); common engraving
+    (and MuseScore's "reset beams") groups them per half-bar (4+4), which keeps
+    the middle of the bar visible. 16ths/32nds keep music21's default (per beat),
+    which already matches. Only contiguous 8ths within one half-bar are joined --
+    rests and longer/shorter notes still break the beam.
+    """
+    for m in part.getElementsByClass(stream.Measure):
+        ts = m.timeSignature or m.getContextByClass(meter.TimeSignature)
+        if ts is None or (ts.numerator, ts.denominator) != (4, 4):
+            continue
+        half_ql = 2.0                      # half a 4/4 bar
+        buckets = {}
+        for el in m.notes:
+            # only notes makeBeams actually beamed (skips tied/otherwise-unbeamed
+            # notes, which must not be re-grouped and have no beam to set)
+            if getattr(el, 'quarterLength', None) == 0.5 and el.beams.beamsList:
+                buckets.setdefault(int(el.offset // half_ql), []).append(el)
+        for els in buckets.values():
+            els.sort(key=lambda e: e.offset)
+            run = []
+            for el in els:
+                if run and el.offset - (run[-1].offset + run[-1].quarterLength) > 1e-6:
+                    _apply_beam_run(run)
+                    run = []
+                run.append(el)
+            _apply_beam_run(run)
+
+
+def _apply_beam_run(run):
+    """Set beam-1 types (start/continue/stop) on a contiguous run of notes."""
+    n = len(run)
+    if n < 2:
+        return
+    for i, el in enumerate(run):
+        if i == 0:
+            el.beams.setByNumber(1, 'start')
+        elif i == n - 1:
+            el.beams.setByNumber(1, 'stop')
+        else:
+            el.beams.setByNumber(1, 'continue')
+
+
 def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None,
                     local_keys=None, measure_ql=None, title=None,
                     staccato=True, slurs=True,
@@ -900,6 +952,14 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
         m.makeRests(fillGaps=True, timeRangeFromBarDuration=True,
                     hideRests=False, inPlace=True)
 
+    # Beams: music21's default groups 8ths per beat (2+2+2+2 in 4/4); common
+    # engraving (MuseScore "reset beams") groups them per half-bar (4+4). Do the
+    # default beaming first (correct for 16ths/32nds), then re-beam the 8ths.
+    rh_ps.makeBeams(inPlace=True)
+    lh_ps.makeBeams(inPlace=True)
+    _rebeam_eighths_44(rh_ps)
+    _rebeam_eighths_44(lh_ps)
+
     score.append(rh_ps)
     score.append(lh_ps)
     score.append(layout.StaffGroup(rh_ps, lh_ps, symbol="brace", barTogether=True))
@@ -927,12 +987,7 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
     # anchors at offset 0 (before any note)
     ps.insert(0, tempo_mark.MetronomeMark(number=int(round(bpm))))
     ps.insert(0, clef_obj)
-    ts = meter.TimeSignature(f"{numerator}/{denominator}")
-    if denominator == 4 and numerator == 4:
-        # music21 默认按拍分组（八分音符 2+2+2+2）；常见刻谱（MuseScore「格式-重置符杠」）
-        # 是按半小节分组（4+4）。partition(2) 把 4/4 分成两个半小节。
-        ts.beamSequence.partition(2)
-    ps.insert(0, ts)
+    ps.insert(0, meter.TimeSignature(f"{numerator}/{denominator}"))
     ps.insert(0, key.KeySignature(ks))
 
     # per-measure high-velocity threshold for the accent rule. The AMT's velocity
