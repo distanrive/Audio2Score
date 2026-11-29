@@ -202,6 +202,7 @@ def build_score(midi_path: str, out_xml: str, *, tempo, downbeats, beats_per_bar
         cluster_window=float(params.get("cluster_window", 4.0)),
         staccato=bool(params.get("staccato", True)),
         slurs=bool(params.get("slurs", True)),
+        arpeggio=bool(params.get("arpeggio", True)),
         accents=bool(params.get("accents", False)),
         dynamics_on=bool(params.get("dynamics", False)),
         ottava=bool(params.get("ottava", False)),
@@ -302,6 +303,7 @@ class Session:
             # 否则 build_score 里的 params.get("staccato", True) 会永远回退到默认值。
             "staccato": _bool(args.get("staccato"), True),
             "slurs": _bool(args.get("slurs"), True),
+            "arpeggio": _bool(args.get("arpeggio"), True),
             "accents": _bool(args.get("accents"), False),
             "dynamics": _bool(args.get("dynamics"), False),
             "ottava": _bool(args.get("ottava"), False),

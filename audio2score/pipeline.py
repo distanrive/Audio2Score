@@ -12,7 +12,7 @@ def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=F
                         device=None, hand_split=60, tempo=None, time_sig=None,
                         key_spec=None, hand_split_method="dp", cluster_window=4.0,
                         downbeat_method="madmom", staccato=True, slurs=True,
-                        accents=False, dynamics=False, ottava=False,
+                        arpeggio=True, accents=False, dynamics=False, ottava=False,
                         clef_changes=False):
     """Transcribe ``audio_path`` to MIDI and/or MusicXML.
 
@@ -59,7 +59,7 @@ def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=F
                          beats_per_bar=beats_per_bar,
                          hand_split_method=hand_split_method,
                          cluster_window=cluster_window,
-                         staccato=staccato, slurs=slurs,
+                         staccato=staccato, slurs=slurs, arpeggio=arpeggio,
                          accents=accents, dynamics_on=dynamics, ottava=ottava,
                          clef_changes=clef_changes)
         result["musicxml"] = str(xml_path)

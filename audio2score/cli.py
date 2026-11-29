@@ -35,6 +35,8 @@ def main(argv=None):
                         "durations, so it is conservative)")
     p.add_argument("--no-slurs", action="store_true",
                    help="do not write phrase slurs (default: on)")
+    p.add_argument("--no-arpeggio", action="store_true",
+                   help="do not collapse rolled chords into arpeggio marks (default: on)")
     p.add_argument("--accents", action="store_true",
                    help="write accents on velocity peaks (off by default)")
     p.add_argument("--dynamics", action="store_true",
@@ -56,6 +58,7 @@ def main(argv=None):
             key_spec=args.key_spec, hand_split_method=args.hand_split_method,
             cluster_window=args.cluster_window, downbeat_method=args.downbeat_method,
             staccato=not args.no_staccato, slurs=not args.no_slurs,
+            arpeggio=not args.no_arpeggio,
             accents=args.accents, dynamics=args.dynamics, ottava=args.ottava,
             clef_changes=args.clef_changes,
         )

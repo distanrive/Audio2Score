@@ -44,6 +44,7 @@ var _advanced: ExpandWidget
 var _marks: ExpandWidget
 var _staccato_sw: Switch
 var _slurs_sw: Switch
+var _arpeggio_sw: Switch
 var _extra_sw := {}
 var _auto_preview: Switch
 
@@ -373,6 +374,20 @@ func _build_params_card() -> Control:
 	_slurs_sw.toggled.connect(func(_on: bool) -> void: _on_params_changed())
 	sl_row.add_child(_slurs_sw)
 	_marks.content.add_child(sl_row)
+
+	var arp_row := HBoxContainer.new()
+	var arp_label := Label.new()
+	arp_label.text = "琶音（滚奏和弦）"
+	arp_label.theme_type_variation = "Subtitle"
+	arp_row.add_child(arp_label)
+	var arp_spacer := Control.new()
+	arp_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	arp_row.add_child(arp_spacer)
+	_arpeggio_sw = Switch.new()
+	_arpeggio_sw.tooltip_text = "把 AMT 输出的快速滚奏折成「和弦 + 波浪线」，而不是一串别扭的 16 分音符"
+	_arpeggio_sw.toggled.connect(func(_on: bool) -> void: _on_params_changed())
+	arp_row.add_child(_arpeggio_sw)
+	_marks.content.add_child(arp_row)
 
 	# 重音 / 力度 / 8va：默认关，曲子合适时再开
 	var extra := [
@@ -1022,6 +1037,7 @@ func _collect_params() -> Dictionary:
 	args["cluster_window"] = snappedf(_cluster_spin.value, 0.1)
 	args["staccato"] = _staccato_sw.is_pressed() if _staccato_sw else true
 	args["slurs"] = _slurs_sw.is_pressed() if _slurs_sw else true
+	args["arpeggio"] = _arpeggio_sw.is_pressed() if _arpeggio_sw else true
 	for key in ["accents", "dynamics", "ottava", "clef_changes"]:
 		if _extra_sw.has(key):
 			args[key] = _extra_sw[key].is_pressed()
@@ -1077,6 +1093,8 @@ func _load_config() -> void:
 		_staccato_sw.set_pressed_no_signal(bool(c.get_value(_CFG, "staccato", true)))
 	if _slurs_sw:
 		_slurs_sw.set_pressed_no_signal(bool(c.get_value(_CFG, "slurs", true)))
+	if _arpeggio_sw:
+		_arpeggio_sw.set_pressed_no_signal(bool(c.get_value(_CFG, "arpeggio", true)))
 	for key in _extra_sw:
 		_extra_sw[key].set_pressed_no_signal(bool(c.get_value(_CFG, key, false)))
 	_auto_preview.set_pressed_no_signal(bool(c.get_value(_CFG, "auto_preview", true)))
@@ -1132,6 +1150,8 @@ func _write_config() -> void:
 		c.set_value(_CFG, "staccato", _staccato_sw.is_pressed())
 	if _slurs_sw:
 		c.set_value(_CFG, "slurs", _slurs_sw.is_pressed())
+	if _arpeggio_sw:
+		c.set_value(_CFG, "arpeggio", _arpeggio_sw.is_pressed())
 	for key in _extra_sw:
 		c.set_value(_CFG, key, _extra_sw[key].is_pressed())
 	c.set_value(_CFG, "auto_preview", _auto_preview.is_pressed())
@@ -1376,6 +1396,8 @@ func _update_actions() -> void:
 		_staccato_sw.disabled = busy
 	if _slurs_sw:
 		_slurs_sw.disabled = busy
+	if _arpeggio_sw:
+		_arpeggio_sw.disabled = busy
 	for key in _extra_sw:
 		_extra_sw[key].disabled = busy
 	_auto_preview.disabled = busy

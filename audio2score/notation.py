@@ -27,9 +27,15 @@ from . import tempo as tempo_utils
 # Krumhansl-Schmuckler pitch-class profiles for key estimation (tonic at C=0).
 _MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
 _MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
-# pitch-class (C=0 .. B=11) -> music21 key name
+# pitch-class (C=0 .. B=11) -> music21 key name.
+# For the two enharmonic ties (equal sharps/flats) the dict defaults to the *flat*
+# spelling, which is the far more common choice in piano music:
+#   pc 6 major  = Gb major (6 flats) over F# major (6 sharps)
+#   pc 3 minor  = Eb minor (6 flats) over D# minor (6 sharps)
+# A local passage in a sharp-key piece can still pick the sharp spelling via
+# ``_estimate_key_signature(..., prefer="sharp")``.
 _MAJOR_KEY = {0: "C", 1: "Db", 2: "D", 3: "Eb", 4: "E", 5: "F",
-              6: "F#", 7: "G", 8: "Ab", 9: "A", 10: "Bb", 11: "B"}
+              6: "Gb", 7: "G", 8: "Ab", 9: "A", 10: "Bb", 11: "B"}
 _MINOR_KEY = {0: "c", 1: "c#", 2: "d", 3: "eb", 4: "e", 5: "f",
               6: "f#", 7: "g", 8: "g#", 9: "a", 10: "bb", 11: "b"}
 
@@ -43,7 +49,7 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
                      subdiv=None, tempo=None, time_sig=None, key_spec=None,
                      downbeats=None, beats=None, beats_per_bar=None, hand_split_method="dp",
                      cluster_window=4.0, staccato=True, slurs=True,
-                     split_half_bar=True, accents=False, dynamics_on=False,
+                     split_half_bar=True, arpeggio=True, accents=False, dynamics_on=False,
                      ottava=False, clef_changes=False):
     """Convert a (transcribed) MIDI file to a grand-staff MusicXML score.
 
@@ -159,10 +165,16 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
             raw_events = [(max(0.0, e[0]), max(0.0, e[1]), e[2], e[3])
                           for e in raw_events if e[1] > 0.0]
 
+    # Rolled chords (琶音): AMT emits a fast ascending/descending run (~40-60 ms
+    # apart) for a rolled chord. Collapse each run onto its first onset so the
+    # hand-split / chord-merge treat it as one chord, and remember which chords
+    # should get an ArpeggioMark (see _detect_rolls).
+    raw_events, roll_sigs = _detect_rolls(raw_events, beat_len) if arpeggio else (raw_events, set())
+
     # local key per measure for tonal spelling (modulation-aware). The written key
     # signature stays the global ``ks``; each note is spelled against its own
     # measure's key so a modulated passage reads correctly.
-    local_keys = _estimate_local_keys(raw_events, measure_sec)
+    local_keys = _estimate_local_keys(raw_events, measure_sec, ks)
 
     # quantization grid: 2/4/8 steps per quarter (eighth/sixteenth/32nd), with
     # triplets handled by the tuplet map (see _detect_tuplets). A literal 1/24
@@ -211,13 +223,14 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
                             local_keys, measure_ql, Path(midi_path).stem,
                             staccato=staccato, slurs=slurs,
                             accents=accents, dynamics_on=dynamics_on, ottava=ottava,
-                            clef_changes=clef_changes)
+                            clef_changes=clef_changes, roll_sigs=roll_sigs)
     # 原子写出：先写同目录临时文件再 os.replace，避免目标文件被占用（MuseScore 打开中）时
     # 留下半截乐谱；``_strip_pedal_numbers`` 的「读回再写」也合并到同一次写出里。
     out_path = Path(out_path)
     tmp_path = out_path.with_name(out_path.name + ".tmp")
     score.write("musicxml", fp=str(tmp_path))
     _strip_pedal_numbers(str(tmp_path))
+    _dedup_arpeggios(str(tmp_path))
     os.replace(str(tmp_path), str(out_path))
     return str(out_path)
 
@@ -407,6 +420,60 @@ def _warp_to_grid(events, db, measure_sec):
     return [(t_to_grid(s), t_to_grid(e), p, v) for s, e, p, v in events]
 
 
+# Rolled-chord (arpeggio) detection. AMT reports a rolled chord as a fast run of
+# notes a few tens of ms apart; the quantization grid cannot express that, so it
+# currently degrades into "a 16th + the rest as longer notes". Instead, collapse
+# the run onto one onset so the existing hand-split / chord-merge produce a single
+# chord, and flag it for an ArpeggioMark (a wavy line) in the engraving.
+# The gap window is *relative to the beat*: a roll is faster than ~a 64th note
+# (beat/12), which a broken-chord figuration in real 32nds/16ths (e.g. Bach
+# preludes) never reaches. A fixed 0.10 s ceiling used to swallow those.
+_ROLL_GAP_LO = 0.025      # s: below this the notes are essentially simultaneous (a chord)
+_ROLL_MAX_LEAP = 13       # semitones: a roll steps within ~an octave; bigger = register jump
+_ROLL_MIN_NOTES = 3
+_ROLL_MIN_SPAN = 5        # semitones: a rolled *chord* spans >= a 4th; a trill/mordent spans ~2
+
+
+def _detect_rolls(events, beat_len):
+    """Collapse rolled chords; return ``(events, roll_sigs)``.
+
+    ``roll_sigs`` is a set of ``(onset_sec, frozenset(pitches))`` -- the collapsed
+    onset and the chord's pitch set -- so the engraver can attach an ArpeggioMark
+    to whatever merged chord those notes end up in.
+    """
+    if len(events) < _ROLL_MIN_NOTES:
+        return events, set()
+    gap_hi = min(0.10, max(0.03, beat_len / 12.0))
+    ev = sorted(events, key=lambda e: (e[0], e[2]))
+    out = list(ev)
+    sigs = set()
+    n = len(ev)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n:
+            gap = ev[j + 1][0] - ev[j][0]
+            leap = abs(ev[j + 1][2] - ev[j][2])
+            if _ROLL_GAP_LO <= gap <= gap_hi and leap <= _ROLL_MAX_LEAP:
+                j += 1
+            else:
+                break
+        if j - i + 1 >= _ROLL_MIN_NOTES:
+            pitches = [ev[k][2] for k in range(i, j + 1)]
+            diffs = [pitches[k + 1] - pitches[k] for k in range(len(pitches) - 1)]
+            span = max(pitches) - min(pitches)
+            if (all(d >= 0 for d in diffs) or all(d <= 0 for d in diffs)) \
+                    and len(set(pitches)) >= _ROLL_MIN_NOTES and span >= _ROLL_MIN_SPAN:
+                t0 = ev[i][0]
+                sigs.add((round(t0, 3), frozenset(pitches)))
+                for k in range(i, j + 1):
+                    out[k] = (t0, ev[k][1], ev[k][2], ev[k][3])
+                i = j + 1
+                continue
+        i += 1
+    return out, sigs
+
+
 def _clip_offsets(events, max_dur_sec, grid_sec, typical_sec=None, measure_grid=None):
     """Clip each note's offset to the next *quantized* onset and a max.
 
@@ -572,7 +639,14 @@ def _quantize(events, bpm, subdiv=2, tuplet_map=None):
     return out
 
 
-def _estimate_key_signature(pitches, durs):
+def _estimate_key_signature(pitches, durs, prefer=None):
+    """Estimate a key signature (sharps count) by Krumhansl-Schmuckler correlation.
+
+    ``prefer`` ("flat" / "sharp" / None) resolves the two enharmonic ties --
+    Gb/F# major (6♭ vs 6♯) and Eb/D# minor (6♭ vs 6♯) -- toward the surrounding
+    key's direction. Without it the flat spelling is used (the common piano
+    choice). This is what keeps a flat-key piece from being mis-spelled in sharps.
+    """
     hist = np.zeros(12)
     for p, d in zip(pitches, durs):
         hist[int(round(p)) % 12] += max(d, 1e-6)
@@ -586,11 +660,16 @@ def _estimate_key_signature(pitches, durs):
             if corr > best_corr:
                 best_corr, best = corr, (tonic, mode)
     tonic, mode = best
-    k = key.Key(_MAJOR_KEY[tonic] if mode == "major" else _MINOR_KEY[tonic])
+    name = _MAJOR_KEY[tonic] if mode == "major" else _MINOR_KEY[tonic]
+    if mode == "major" and tonic == 6:
+        name = {"flat": "Gb", "sharp": "F#"}.get(prefer, "Gb")
+    elif mode == "minor" and tonic == 3:
+        name = {"flat": "eb", "sharp": "d#"}.get(prefer, "eb")
+    k = key.Key(name)
     return k.sharps
 
 
-def _estimate_local_keys(raw_events, measure_sec):
+def _estimate_local_keys(raw_events, measure_sec, global_sharps=0):
     """Estimate a local key (sharps) per measure via a sliding window.
 
     Returns a list of length ``n_measures``; entry ``i`` is the sharps count for
@@ -602,6 +681,7 @@ def _estimate_local_keys(raw_events, measure_sec):
     """
     if not raw_events:
         return []
+    prefer = "flat" if global_sharps < 0 else ("sharp" if global_sharps > 0 else None)
     max_end = max(e[1] for e in raw_events)
     n_measures = int(max_end // measure_sec) + 1
     keys = []
@@ -609,7 +689,8 @@ def _estimate_local_keys(raw_events, measure_sec):
         lo, hi = mi * measure_sec, (mi + 1) * measure_sec
         win_lo, win_hi = max(0.0, lo - measure_sec), hi + measure_sec
         sel = [(e[2], max(e[1] - e[0], 1e-6)) for e in raw_events if win_lo <= e[0] < win_hi]
-        keys.append(_estimate_key_signature([p for p, _ in sel], [d for _, d in sel])
+        keys.append(_estimate_key_signature([p for p, _ in sel], [d for _, d in sel],
+                                            prefer=prefer)
                     if len(sel) >= 4 else None)
     return keys
 
@@ -771,7 +852,8 @@ def _split_at_half_bar(events, measure_ql, min_ql):
 def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None,
                     local_keys=None, measure_ql=None, title=None,
                     staccato=True, slurs=True,
-                    accents=False, dynamics_on=False, ottava=False, clef_changes=False):
+                    accents=False, dynamics_on=False, ottava=False, clef_changes=False,
+                    roll_sigs=None):
     score = stream.Score()
     # 标题：去掉 music21 默认的 "Music21 Fragment"，用音频文件名（预览图 / MuseScore 里显示）
     if title:
@@ -783,13 +865,15 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
     rh_ps, rh_notes = _make_part_staff(rh, ks, numerator, denominator, bpm,
                                        clef.TrebleClef(), local_keys, measure_ql,
                                        staccato, accents, dynamics_on, ottava,
-                                       bass_staff=False, clef_changes=clef_changes)
+                                       bass_staff=False, clef_changes=clef_changes,
+                                       roll_sigs=roll_sigs)
     lh_ps, lh_notes = _make_part_staff(lh, ks, numerator, denominator, bpm,
                                        clef.BassClef(), local_keys, measure_ql,
                                        staccato, accents,
                                        False,          # dynamics go on the top staff only
                                        ottava,
-                                       bass_staff=True, clef_changes=clef_changes)
+                                       bass_staff=True, clef_changes=clef_changes,
+                                       roll_sigs=roll_sigs)
 
     if slurs:
         for ps, evs, ns in ((rh_ps, rh, rh_notes), (lh_ps, lh, lh_notes)):
@@ -825,7 +909,7 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
 def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
                      local_keys=None, measure_ql=None, staccato=True,
                      accents=False, dynamics_on=False, ottava=False, bass_staff=False,
-                     clef_changes=False):
+                     clef_changes=False, roll_sigs=None):
     """Build a flat PartStaff (notes at global offsets) plus its note objects.
 
     ``makeMeasures`` is applied by the caller so pedal marks can be added first.
@@ -843,7 +927,12 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
     # anchors at offset 0 (before any note)
     ps.insert(0, tempo_mark.MetronomeMark(number=int(round(bpm))))
     ps.insert(0, clef_obj)
-    ps.insert(0, meter.TimeSignature(f"{numerator}/{denominator}"))
+    ts = meter.TimeSignature(f"{numerator}/{denominator}")
+    if denominator == 4 and numerator == 4:
+        # music21 默认按拍分组（八分音符 2+2+2+2）；常见刻谱（MuseScore「格式-重置符杠」）
+        # 是按半小节分组（4+4）。partition(2) 把 4/4 分成两个半小节。
+        ts.beamSequence.partition(2)
+    ps.insert(0, ts)
     ps.insert(0, key.KeySignature(ks))
 
     # per-measure high-velocity threshold for the accent rule. The AMT's velocity
@@ -867,6 +956,13 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
         vels = [v for _p, _d, v in pitches]
         gap_ql = (onsets[i + 1] - onset) if i + 1 < len(onsets) else None
         n = _make_note(int_pitches, dur, spell_ks, tie_mark, perfs, staccato, gap_ql)
+        if roll_sigs and isinstance(n, chord.Chord) and len(n.notes) >= 2:
+            onset_sec = onset * (60.0 / bpm)
+            cset = frozenset(int_pitches)
+            for _sig_onset, sig_pitches in roll_sigs:
+                if sig_pitches <= cset and abs(onset_sec - _sig_onset) < 0.2:
+                    n.expressions.append(expressions.ArpeggioMark("normal"))
+                    break
         if accents and measure_ql and tie_mark is None:
             thr = measure_vel.get(int(onset // measure_ql))
             on_beat = abs(onset - round(onset)) < 0.13
@@ -895,10 +991,10 @@ def _add_clef_changes(ps, events, notes, bass_staff, min_notes=4, min_span=2.0):
 
     if bass_staff:
         hit = lambda e: min(p for p, _perf, _v in e[2]) >= 57      # A3
-        new_clef, old_clef = m21clef.TrebleClef(), m21clef.BassClef()
+        new_clef, old_clef = m21clef.TrebleClef, m21clef.BassClef
     else:
         hit = lambda e: max(p for p, _perf, _v in e[2]) <= 52      # E3
-        new_clef, old_clef = m21clef.BassClef(), m21clef.TrebleClef()
+        new_clef, old_clef = m21clef.BassClef, m21clef.TrebleClef
 
     run = []
     segs = []
@@ -916,8 +1012,10 @@ def _add_clef_changes(ps, events, notes, bass_staff, min_notes=4, min_span=2.0):
         start, end = seg[0][0], seg[-1][0] + seg[-1][1]
         if end - start < min_span:
             continue
-        ps.insert(start, new_clef)
-        ps.insert(end, old_clef)
+        # 每次插入都要新建对象：music21 不允许同一个 clef 对象出现在一个 Stream 里两次
+        #（多段换谱号时复用同一对象会抛 "already found in this Stream"）。
+        ps.insert(start, new_clef())
+        ps.insert(end, old_clef())
 
 
 def _add_accent(n):
@@ -1052,6 +1150,26 @@ def _strip_pedal_numbers(xml_path):
     """
     text = Path(xml_path).read_text(encoding="utf-8")
     text = re.sub(r'(<pedal[^>]*?) number="\d+"', r"\1", text)
+    Path(xml_path).write_text(text, encoding="utf-8")
+
+
+def _dedup_arpeggios(xml_path):
+    """Keep a single ``<arpeggiate/>`` per chord.
+
+    music21 broadcasts a chord-level ArpeggioMark to *every* note of the chord
+    (a 4-note chord exports four ``<arpeggiate/>`` tags), which MuseScore may read
+    as overlapping wavy lines. Keep only the one on the first (bottom) note of
+    each chord and drop the rest from the ``<chord/>`` continuation notes.
+    """
+    text = Path(xml_path).read_text(encoding="utf-8")
+
+    def _keep_first(m):
+        block = m.group(0)
+        if "<chord" in block:
+            block = re.sub(r"<arpeggiate[^>]*/>", "", block)
+        return block
+
+    text = re.sub(r"<note>.*?</note>", _keep_first, text, flags=re.S)
     Path(xml_path).write_text(text, encoding="utf-8")
 
 
