@@ -1,6 +1,8 @@
 # Audio2Score
 
-音频 → 钢琴双谱表乐谱（MusicXML）。目标：把钢琴音乐（独奏或带伴奏）自动转成规范钢琴谱，最后在 MuseScore 人工微调。
+音频 → 钢琴双谱表乐谱（MusicXML）。目标：把钢琴音乐（独奏或带伴奏）自动转成规范钢琴谱。
+
+![Audio2Score 图标](README.assets/icon-256.png)
 
 ## 架构（路线 B，双入口）
 
@@ -43,6 +45,8 @@ pip install pretty_midi
 pip install music21
 pip install madmom-infer               # 下拍检测（纯 numpy 的 madmom 重写，无编译）
 pip install beat-this                  # 可选：CPJKU 神经节拍/下拍跟踪（--downbeat-method beatthis）
+pip install websockets                 # Godot GUI 后端（WebSocket 通信，仅用 GUI 时）
+pip install Pillow                     # Godot GUI 预览图缩放（可选）
 ```
 
 > ⚠️ `beat-this` 依赖 `torchaudio`，用 PyPI 直接装会**把 CUDA torch 换成 CPU 版**。若已装好 CUDA torch，装 beat-this 后务必重装 CUDA 栈：
@@ -147,7 +151,6 @@ audio2score/
   notation.py    # MIDI → MusicXML（量化/左右手分割/调号/拼写/连音/tie）
   pipeline.py    # 串联：音频 → MIDI → MusicXML
   cli.py         # 命令行入口（python -m audio2score）
-  preview.py     # verovio 渲染 MusicXML → SVG（GUI 未用，可删）
 godot_gui/       # Godot 4 前端 GUI（推荐，见「使用」）
 run_gui_example.bat  # Godot GUI 启动示例（通用，GODOT 路径留空）
 README.md        # 说明

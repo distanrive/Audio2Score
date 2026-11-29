@@ -17,6 +17,7 @@ compatibility/default_parent_skeleton_in_mesh_instance_3d=true
 config/name="godot_gui"
 config/description="Audio2Score：Godot 前端 + Python 后端"
 run/main_scene="res://scenes/app.tscn"
+config/icon="res://icon.svg"
 config/features=PackedStringArray("4.7")
 
 [autoload]
