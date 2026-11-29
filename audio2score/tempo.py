@@ -79,15 +79,15 @@ def detect_downbeats(audio, sr, bpm):
         from madmom_infer.features.downbeats import (
             DBNDownBeatTrackingProcessor, RNNDownBeatProcessor)
     except Exception:
-        return np.empty(0), None, None
+        return np.empty(0), None, None, np.empty(0)
     try:
         act = np.asarray(RNNDownBeatProcessor()(audio))
         dbn = DBNDownBeatTrackingProcessor(beats_per_bar=[2, 3, 4, 6], fps=100)
         beats = np.asarray(dbn(act))
     except Exception:
-        return np.empty(0), None, None
+        return np.empty(0), None, None, np.empty(0)
     if beats.size == 0:
-        return np.empty(0), None, None
+        return np.empty(0), None, None, np.empty(0)
 
     # 3/4 vs 6/4 disambiguation: a 6-beat bar is two 3-beat groups, so madmom's
     # 6/4 is often a *doubled* 3/4 (its onset/HMM fit can't tell the two apart).
@@ -118,7 +118,7 @@ def detect_downbeats(audio, sr, bpm):
         ibi = np.diff(beats[:, 0])
         ibi = ibi[ibi > 0]
         tempo = 60.0 / float(np.median(ibi)) if len(ibi) else None
-    return downbeats, beats_per_bar, tempo
+    return downbeats, beats_per_bar, tempo, beats[:, 0]
 
 
 def _downbeat_separation(act, beats, fps=100):
@@ -153,7 +153,7 @@ def detect_downbeats_beatthis(audio, sr):
         import torch as _torch
         from beat_this.inference import Audio2Beats
     except Exception:
-        return np.empty(0), None, None
+        return np.empty(0), None, None, np.empty(0)
     try:
         device = "cuda" if _torch.cuda.is_available() else "cpu"
         a2b = Audio2Beats(checkpoint_path="final0", device=device)
@@ -161,9 +161,9 @@ def detect_downbeats_beatthis(audio, sr):
         beats = np.asarray(beats, dtype=float)
         downbeats = np.asarray(downbeats, dtype=float)
     except Exception:
-        return np.empty(0), None, None
+        return np.empty(0), None, None, np.empty(0)
     if downbeats.size < 2:
-        return np.empty(0), None, None
+        return np.empty(0), None, None, np.empty(0)
 
     bpb = _beats_per_bar(beats, downbeats)
     if downbeats.size >= 3:
@@ -172,7 +172,7 @@ def detect_downbeats_beatthis(audio, sr):
     else:
         ibi = np.diff(beats)
         tempo = 60.0 / float(np.median(ibi)) if len(ibi) else None
-    return downbeats, bpb, tempo
+    return downbeats, bpb, tempo, beats
 
 
 def _beats_per_bar(beats, downbeats):

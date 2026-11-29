@@ -11,7 +11,9 @@ from .notation import midi_to_musicxml
 def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=False,
                         device=None, hand_split=60, tempo=None, time_sig=None,
                         key_spec=None, hand_split_method="dp", cluster_window=4.0,
-                        downbeat_method="madmom"):
+                        downbeat_method="madmom", staccato=True, slurs=True,
+                        accents=False, dynamics=False, ottava=False,
+                        clef_changes=False):
     """Transcribe ``audio_path`` to MIDI and/or MusicXML.
 
     By default both files are kept. ``midi_only=True`` skips MusicXML;
@@ -29,8 +31,8 @@ def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=F
     stem = audio_path.stem
     midi_path = out_dir / f"{stem}.mid"
 
-    amt = PianoAMT(device=device)
-    res = amt.transcribe_file(str(audio_path), str(midi_path), tempo=tempo)
+    amt_model = PianoAMT(device=device)
+    res = amt_model.transcribe_file(str(audio_path), str(midi_path), tempo=tempo)
     bpm = res["tempo"]
 
     result = {"tempo": bpm}
@@ -42,9 +44,9 @@ def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=F
         # resamples internally so it also accepts 44.1k.
         y44, _ = audio_utils.load_audio(str(audio_path), target_sr=44100)
         if downbeat_method == "beatthis":
-            downbeats, beats_per_bar, detected_tempo = tempo_utils.detect_downbeats_beatthis(y44, 44100)
+            downbeats, beats_per_bar, detected_tempo, beats = tempo_utils.detect_downbeats_beatthis(y44, 44100)
         else:
-            downbeats, beats_per_bar, detected_tempo = tempo_utils.detect_downbeats(y44, 44100, bpm)
+            downbeats, beats_per_bar, detected_tempo, beats = tempo_utils.detect_downbeats(y44, 44100, bpm)
         # the beat tracker's tempo is more reliable than AMT/librosa; use it to
         # correct double/half-tempo mis-detections (e.g. 79 bpm -> 158).
         if detected_tempo is not None:
@@ -53,10 +55,13 @@ def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=F
         xml_path = out_dir / f"{stem}.musicxml"
         midi_to_musicxml(str(midi_path), str(xml_path), audio=y, sr=sr,
                          hand_split=hand_split, tempo=bpm, time_sig=time_sig,
-                         key_spec=key_spec, downbeats=downbeats,
+                         key_spec=key_spec, downbeats=downbeats, beats=beats,
                          beats_per_bar=beats_per_bar,
                          hand_split_method=hand_split_method,
-                         cluster_window=cluster_window)
+                         cluster_window=cluster_window,
+                         staccato=staccato, slurs=slurs,
+                         accents=accents, dynamics_on=dynamics, ottava=ottava,
+                         clef_changes=clef_changes)
         result["musicxml"] = str(xml_path)
         if musicxml_only:
             midi_path.unlink(missing_ok=True)

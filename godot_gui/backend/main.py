@@ -169,21 +169,23 @@ def detect_beats(audio: str, tempo_prior: float | None) -> tuple:
     转成纯 Python 类型，好放进缓存或 JSON。
     """
     y44, _ = a2s_audio.load_audio(audio, target_sr=44100)
-    downbeats, beats_per_bar, tempo = a2s_tempo.detect_downbeats(
+    downbeats, beats_per_bar, tempo, beats = a2s_tempo.detect_downbeats(
         y44, 44100, tempo_prior if tempo_prior else 120.0)
     return (
         [float(t) for t in downbeats],
         int(beats_per_bar) if beats_per_bar else None,
         float(tempo) if tempo else None,
+        [float(t) for t in beats],
     )
 
 
 def build_score(midi_path: str, out_xml: str, *, tempo, downbeats, beats_per_bar,
-                params: dict) -> str:
+                params: dict, beats=None) -> str:
     """只跑记谱层：MIDI -> MusicXML。
 
     ``params`` 来自前端：time_sig / key_spec / hand_split / hand_split_method /
-    cluster_window。**显式拍号时把 ``beats_per_bar`` 置 None**，否则它会覆盖用户选的分子。
+    cluster_window / staccato / slurs。**显式拍号时把 ``beats_per_bar`` 置 None**，
+    否则它会覆盖用户选的分子。
     """
     explicit_meter = bool(params.get("time_sig"))
     midi_to_musicxml(
@@ -194,9 +196,16 @@ def build_score(midi_path: str, out_xml: str, *, tempo, downbeats, beats_per_bar
         time_sig=params.get("time_sig") or None,
         key_spec=params.get("key_spec"),
         downbeats=downbeats or None,
+        beats=beats or None,
         beats_per_bar=None if explicit_meter else beats_per_bar,
         hand_split_method=str(params.get("hand_split_method", "dp")),
         cluster_window=float(params.get("cluster_window", 4.0)),
+        staccato=bool(params.get("staccato", True)),
+        slurs=bool(params.get("slurs", True)),
+        accents=bool(params.get("accents", False)),
+        dynamics_on=bool(params.get("dynamics", False)),
+        ottava=bool(params.get("ottava", False)),
+        clef_changes=bool(params.get("clef_changes", False)),
     )
     return out_xml
 
@@ -310,7 +319,7 @@ class Session:
 
             # ---- 2. 节拍 / 下拍（madmom，约 8 秒；42 秒的曲子） ----
             await self.progress("检测节拍与下拍…", _P_BEATS)
-            downbeats, beats_per_bar, detected = await asyncio.to_thread(
+            downbeats, beats_per_bar, detected, beats = await asyncio.to_thread(
                 detect_beats, audio, tempo)
             if detected:
                 tempo = detected
@@ -319,6 +328,7 @@ class Session:
                 "tempo": tempo,
                 "downbeats": downbeats,
                 "beats_per_bar": beats_per_bar,
+                "beats": beats,
             }
             await self.log_msg("节拍：每小节 %s 拍，tempo %.1f" % (beats_per_bar, float(tempo or 0)))
 
@@ -326,7 +336,8 @@ class Session:
             await self.progress("生成乐谱…", _P_NOTATE)
             await asyncio.to_thread(build_score, midi_path, xml_path,
                                     tempo=tempo, downbeats=downbeats,
-                                    beats_per_bar=beats_per_bar, params=params)
+                                    beats_per_bar=beats_per_bar, params=params,
+                                    beats=beats)
 
             # ---- 4. 预览：MuseScore 导出 PNG ----
             await self.progress("渲染预览图…", _P_RENDER)
@@ -381,10 +392,11 @@ class Session:
         try:
             if not entry.get("downbeats"):
                 await self.progress("补算节拍与下拍…", 25)
-                downbeats, beats_per_bar, detected = await asyncio.to_thread(
+                downbeats, beats_per_bar, detected, beats = await asyncio.to_thread(
                     detect_beats, entry["audio"], entry.get("tempo"))
                 entry["downbeats"] = downbeats
                 entry["beats_per_bar"] = beats_per_bar
+                entry["beats"] = beats
                 if detected:
                     entry["tempo"] = detected
             await self.progress("重新记谱…", 60)
@@ -392,7 +404,7 @@ class Session:
                                     tempo=entry.get("tempo"),
                                     downbeats=entry.get("downbeats"),
                                     beats_per_bar=entry.get("beats_per_bar"),
-                                    params=params)
+                                    params=params, beats=entry.get("beats"))
             # 保存为最终乐谱后，临时预览谱就没用了（预览 PNG 仍保留，它是最终谱的预览）
             if save:
                 try:

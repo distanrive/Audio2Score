@@ -18,7 +18,8 @@ from pathlib import Path
 
 import numpy as np
 import pretty_midi
-from music21 import chord, clef, expressions, instrument, key, layout, metadata, meter, note, stream, tie, tempo as tempo_mark
+from music21 import (articulations, chord, clef, expressions, instrument, key, layout,
+                     metadata, meter, note, spanner, stream, tie, tempo as tempo_mark)
 
 from . import tempo as tempo_utils
 
@@ -39,8 +40,10 @@ _PICKUP_EPS = 0.05
 
 def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60,
                      subdiv=None, tempo=None, time_sig=None, key_spec=None,
-                     downbeats=None, beats_per_bar=None, hand_split_method="dp",
-                     cluster_window=4.0):
+                     downbeats=None, beats=None, beats_per_bar=None, hand_split_method="dp",
+                     cluster_window=4.0, staccato=True, slurs=True,
+                     split_half_bar=True, accents=False, dynamics_on=False,
+                     ottava=False, clef_changes=False):
     """Convert a (transcribed) MIDI file to a grand-staff MusicXML score.
 
     ``tempo`` (bpm), ``time_sig`` (int => ``N/4``, or ``"N/D"`` e.g. ``"17/8"``)
@@ -95,20 +98,44 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
     ks = _resolve_key(key_spec) if key_spec is not None \
         else _estimate_key_signature([e[2] for e in raw_events], [e[1] - e[0] for e in raw_events])
 
-    # Downbeat alignment + tempo-drift/rubato re-anchor. The downbeats define the
-    # measure boundaries: warp each event through a piecewise-linear map that
-    # sends downbeat ``db[k]`` to grid time ``k*measure_sec``, so a note on a
-    # downbeat always lands exactly on a measure boundary and the first downbeat
-    # becomes measure 1 beat 1 (time 0). This also cancels tempo drift / rubato
-    # (a single constant tempo can't align downbeats over a long piece: a ~1%
-    # tempo error accumulates into several beats of drift, pushing notes off
-    # measure boundaries). The constant-tempo grid below then only subdivides
-    # *within* a measure.
+    # Beat/downbeat alignment + tempo-drift/rubato re-anchor. Each anchor is
+    # mapped to a fixed grid step: with ``beats`` every beat gets its own anchor
+    # (so tempo drift *inside* a bar is cancelled too, not just at barlines);
+    # without beats we fall back to the downbeats (one anchor per measure).
     beat_len = 60.0 / bpm
-    measure_sec = numerator * beat_len
-    if downbeats is not None and len(downbeats) >= 2:
-        raw_events = _warp_to_grid(raw_events, np.asarray(downbeats, dtype=float),
-                                   measure_sec)
+    # One *measure* is ``numerator * 4/denominator`` quarter notes -- the
+    # denominator is not always 4! Using ``numerator * beat_len`` (== numerator
+    # quarters) is right for /4 but halves the measure for 2/2 and doubles it for
+    # 6/8, which compresses/stretches the whole piece through ``_warp_to_grid``
+    # (found by tools/asap_eval.py on Bach's 2/2 and 12/16 pieces: an entire
+    # score came out 2x / 4x too short).
+    measure_ql = numerator * 4.0 / denominator
+    measure_sec = measure_ql * beat_len
+    anchors = None
+    step_sec = measure_sec
+    if beats is not None and len(beats) >= 4:
+        # sanity check: madmom occasionally reports beats at the wrong tempo
+        # octave (2x / 0.5x). If the beat count does not match
+        # downbeats x beats_per_bar, per-beat anchoring would compress or stretch
+        # the whole piece -- fall back to the downbeats instead.
+        trust = True
+        if downbeats is not None and beats_per_bar and len(downbeats) >= 3:
+            expected = (len(downbeats) - 1) * int(beats_per_bar) + 1
+            trust = 0.85 * expected <= len(beats) <= 1.15 * expected
+        if trust:
+            beats = np.asarray(beats, dtype=float)
+            # align on the first downbeat so measure 1 beat 1 is still time 0
+            if downbeats is not None and len(downbeats) >= 1:
+                i0 = int(np.argmin(np.abs(beats - float(downbeats[0]))))
+            else:
+                i0 = 0
+            anchors = beats[i0:] - beats[i0]
+            step_sec = (measure_sec / numerator)      # one beat on the output grid
+    elif downbeats is not None and len(downbeats) >= 2:
+        anchors = np.asarray(downbeats, dtype=float) - float(downbeats[0])
+
+    if anchors is not None and len(anchors) >= 2:
+        raw_events = _warp_to_grid(raw_events, anchors, step_sec)
         # A pickup (anacrusis) before the first downbeat warps to negative time;
         # shift the whole score forward by whole measures so it sits in a leading
         # measure (downbeats stay on measure boundaries, leading rests fill the
@@ -129,9 +156,10 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
     # measure's key so a modulated passage reads correctly.
     local_keys = _estimate_local_keys(raw_events, measure_sec)
 
-    # adaptive quantization grid: sixteenths where the music actually has them,
-    # else eighths (a fixed eighth grid merges sixteenths at slow tempi, e.g.
-    # 79 bpm sixteenths of 0.19 s snap to the same eighth).
+    # quantization grid: 2/4/8 steps per quarter (eighth/sixteenth/32nd), with
+    # triplets handled by the tuplet map (see _detect_tuplets). A literal 1/24
+    # grid was tried (T28) but is not notatable: 24th-note durations and the
+    # slivers it leaves between notes cannot be written to MusicXML.
     if subdiv is None:
         subdiv = _detect_subdiv(raw_events, bpm)
 
@@ -147,14 +175,16 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
     typical_sec = float(np.median(_gaps)) if len(_gaps) else max_dur_sec
 
     measure_grid = numerator * subdiv
-    measure_ql = numerator * 4.0 / denominator
 
     def process(hand_events):
         tie_info = _tie_candidates(hand_events, measure_sec, grid_sec, max_dur_sec)
         clipped = _clip_offsets(hand_events, max_dur_sec, grid_sec, typical_sec, measure_grid)
         tuplet_map = _detect_tuplets(clipped, beat_len, subdiv)
         chords = _chord_merge(_quantize(clipped, bpm, subdiv, tuplet_map))
-        return _apply_ties(chords, tie_info, beat_len, subdiv, measure_ql)
+        evs = _apply_ties(chords, tie_info, beat_len, subdiv, measure_ql)
+        if split_half_bar and numerator % 2 == 0:
+            evs = _split_at_half_bar(evs, measure_ql, 1.0 / subdiv)
+        return evs
 
     if hand_split_method == "cluster":
         rh_raw, lh_raw = _split_hands_cluster_local(raw_events, cluster_window * measure_sec)
@@ -170,7 +200,11 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
     pedal_segments = []
 
     score = _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments,
-                            local_keys, measure_ql, Path(midi_path).stem)
+                            local_keys, measure_ql, Path(midi_path).stem,
+                            staccato=staccato, slurs=slurs,
+                            perf_norm=_perf_norm(rh, lh),
+                            accents=accents, dynamics_on=dynamics_on, ottava=ottava,
+                            clef_changes=clef_changes)
     score.write("musicxml", fp=str(out_path))
     _strip_pedal_numbers(str(out_path))
     return str(out_path)
@@ -383,6 +417,9 @@ def _clip_offsets(events, max_dur_sec, grid_sec, typical_sec=None, measure_grid=
         typical_sec = float(np.median(gaps)) if len(gaps) else max_dur_sec
     out = []
     for start, end, pitch, vel in events:
+        # performed length *before* clipping: staccato / slur / grace decisions
+        # need it, and clipping below would otherwise destroy it (T5)
+        perf = max(end - start, 0.0)
         s_idx = grid_idx(start)
         nxt_idx = next((i for i in distinct if i > s_idx), None)
         if measure_grid:
@@ -398,7 +435,7 @@ def _clip_offsets(events, max_dur_sec, grid_sec, typical_sec=None, measure_grid=
         end = min(end, cap)
         if end - start < 0.05:
             end = start + 0.05
-        out.append((start, end, pitch, vel))
+        out.append((start, end, pitch, vel, perf))
     return out
 
 
@@ -493,18 +530,48 @@ def _detect_tuplets(events, beat_len, subdiv):
     return result
 
 
-def _quantize(events, bpm, subdiv=2, tuplet_map=None):
-    """Snap (start, end, pitch, vel) to the subdiv grid, in quarter-length units.
+# T28: one grid for binary and ternary subdivisions. 24 steps per quarter note
+# covers 8th (12), 16th (6), 32nd (3), dotted values (18, 9) *and* triplets
+# (8 = 1/3) / sextuplets (4) -- the old 2/4/8 grids could only do one family and
+# needed a separate heuristic to detect triplets. Quintuplets (24/5) and
+# septuplets are not on it and keep the explicit tuplet path.
+GRID_STEPS = 24
 
-    Notes whose onset is in ``tuplet_map`` (from :func:`_detect_tuplets`) are
-    placed on the tuplet grid instead, so an eighth-note triplet is written as
-    three equal 1/3-quarter notes (music21 then emits the tuplet).
+# Values music21 can write without a tuplet (dotted included) plus the triplet
+# family that lands on the 24-grid. A duration snapped to this set never comes
+# out "inexpressible".
+_NOTATABLE = [4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.375, 0.25, 0.1875,
+              0.125, 0.09375, 0.0625, 0.03125,
+              4.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0, 1.0 / 12.0]
+
+
+def _snap_dur(dur_ql, min_ql):
+    """Nearest notatable duration (never below ``min_ql``)."""
+    dur_ql = max(dur_ql, min_ql)
+    return min(_NOTATABLE, key=lambda v: (abs(v - dur_ql), -v))
+
+
+def _floor_dur(dur_ql, min_ql):
+    """Largest notatable duration <= ``dur_ql`` (used when capping overlaps)."""
+    dur_ql = max(dur_ql, min_ql)
+    ok = [v for v in _NOTATABLE if v <= dur_ql + 1e-9]
+    return max(ok) if ok else min_ql
+
+
+def _quantize(events, bpm, subdiv=GRID_STEPS, tuplet_map=None):
+    """Snap (start, end, pitch, vel, perf) to a ``subdiv``-steps-per-quarter grid.
+
+    With the default 24 steps the onset grid already contains triplets, so a
+    triplet no longer needs its own code path; durations are then snapped to a
+    value music21 can notate (the raw grid step 1/24 is *not* notatable). Notes
+    covered by ``tuplet_map`` (quintuplets/septuplets) keep their exact
+    fractional position and length.
     """
     beat_len = 60.0 / bpm
     grid = beat_len / subdiv
     tuplet_map = tuplet_map or {}
     out = []
-    for start, end, pitch, _vel in events:
+    for start, end, pitch, _vel, perf in events:
         key = round(start, 4)
         if key in tuplet_map:
             # tuplet note: exact fractional position and length (rounding 1/3 to
@@ -518,7 +585,7 @@ def _quantize(events, bpm, subdiv=2, tuplet_map=None):
                 dur_ql = 1.0 / subdiv
             onset_ql = round(max(0.0, onset_ql), 4)
             dur_ql = round(dur_ql, 4)
-        out.append((onset_ql, dur_ql, pitch))
+        out.append((onset_ql, dur_ql, pitch, perf / beat_len, _vel))
     return out
 
 
@@ -565,17 +632,27 @@ def _estimate_local_keys(raw_events, measure_sec):
 
 
 def _chord_merge(qevents):
-    """Merge simultaneous notes (same quantized onset) into chords."""
+    """Merge simultaneous notes (same quantized onset) into chords.
+
+    Each pitch keeps its own *performed* length (for articulation decisions in
+    T6/T8); the chord's written duration is the longest one, capped so a short
+    note under a long chord cannot stretch the chord over the next onset (T23).
+    """
     d = {}
-    for onset, dur, pitch in qevents:
+    for onset, dur, pitch, perf, vel in qevents:
         k = round(onset, 2)
         if k not in d:
             d[k] = [onset, dur, []]
         d[k][1] = max(d[k][1], dur)
-        d[k][2].append(pitch)
-    items = [(v[0], v[1], sorted(v[2])) for v in d.values()]
-    items.sort(key=lambda x: x[0])
-    return items
+        d[k][2].append((pitch, perf, vel))
+    items = sorted(d.values(), key=lambda v: v[0])
+    onsets = [v[0] for v in items]
+    out = []
+    for i, (onset, dur, pitches) in enumerate(items):
+        if i + 1 < len(onsets):
+            dur = min(dur, onsets[i + 1] - onset)   # never overrun the next chord
+        out.append((onset, max(dur, 0.0), sorted(pitches)))
+    return out
 
 
 def _tie_candidates(events, measure_sec, grid_sec, max_dur_sec):
@@ -640,8 +717,90 @@ def _apply_ties(chords, tie_info, beat_len, subdiv, measure_ql):
     return out
 
 
+def _slur_segments(events, max_gap_ql=0.3, max_leap=5, max_repeat=True,
+                   min_notes=3, max_notes=6, max_span_ql=8.0):
+    """Index ranges ``(i0, i1)`` over ``events`` that look like one legato phrase.
+
+    A phrase breaks on a real gap (the next note does not start before the
+    previous one ends, plus ``max_gap_ql``), on a leap over ``max_leap``
+    semitones, on a repeated top note (a new articulation, not a slur), after
+    ``max_notes`` notes, or after ``max_span_ql`` quarter lengths. Tied
+    continuations are skipped -- a tie is already a line across the barline and
+    must not become a slur.
+
+    ``events`` are ``(onset_ql, dur_ql, [(pitch, perf_ql), ...], tie_mark)``.
+    """
+    idx = [i for i, e in enumerate(events) if e[3] is None]
+    if len(idx) < min_notes:
+        return []
+    top = lambda e: max(p for p, _perf, _vel in e[2])
+    gap = lambda a, b: b[0] - (a[0] + a[1])
+
+    segs, start = [], 0
+    for k in range(1, len(idx)):
+        prev, cur = events[idx[k - 1]], events[idx[k]]
+        span = cur[0] - events[idx[start]][0]
+        step = abs(top(cur) - top(prev))
+        broke = (gap(prev, cur) > max_gap_ql or step > max_leap
+                 or (max_repeat and top(cur) == top(prev))
+                 or (k - start) >= max_notes or span > max_span_ql)
+        if broke:
+            if k - start >= min_notes:
+                segs.append((idx[start], idx[k - 1]))
+            start = k
+    if len(idx) - start >= min_notes:
+        segs.append((idx[start], idx[-1]))
+    return segs
+
+
+def _split_at_half_bar(events, measure_ql, min_ql):
+    """Split notes that hide the middle of an even-meter bar into tied halves.
+
+    A note that starts in the first half of a 4/4 (2/2, 6/8, 12/16...) bar and
+    ends in the second half hides the mid-bar beat, which no engraver does. Odd
+    meters (3/4, 3/8, 5/4) have no such convention, so they are left alone.
+
+    Tie marks are rewritten so the split stays musically correct: a plain note
+    becomes start/stop, a note that was already the start of a barline tie
+    becomes start/continue, and its continuation becomes continue/stop.
+    """
+    half = measure_ql / 2.0
+    out = []
+    for onset, dur, pitches, tie_mark in events:
+        end = onset + dur
+        # mid-bar boundary strictly inside the note
+        k = int(onset // measure_ql)
+        cut = k * measure_ql + half
+        if cut <= onset + 1e-6:
+            cut += measure_ql
+        if not (onset + 1e-6 < cut < end - 1e-6) or min(cut - onset, end - cut) < min_ql:
+            out.append((onset, dur, pitches, tie_mark))
+            continue
+        first_tie = {None: "start", "start": "start", "stop": "continue",
+                     "continue": "continue"}[tie_mark]
+        last_tie = {None: "stop", "stop": "stop", "start": "continue",
+                    "continue": "continue"}[tie_mark]
+        out.append((onset, cut - onset, pitches, first_tie))
+        out.append((cut, end - cut, pitches, last_tie))
+    return out
+
+
+def _perf_norm(*event_lists):
+    """Median performed/written duration ratio of a piece (pedal-length baseline)."""
+    rs = []
+    for evs in event_lists:
+        for _onset, dur, pitches, tie_mark in evs:
+            if tie_mark is not None or dur <= 0:
+                continue
+            for _p, perf, _v in pitches:
+                rs.append(perf / dur)
+    return float(np.median(rs)) if rs else 1.0
+
+
 def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None,
-                    local_keys=None, measure_ql=None, title=None):
+                    local_keys=None, measure_ql=None, title=None,
+                    staccato=True, slurs=True, perf_norm=1.0,
+                    accents=False, dynamics_on=False, ottava=False, clef_changes=False):
     score = stream.Score()
     # 标题：去掉 music21 默认的 "Music21 Fragment"，用音频文件名（预览图 / MuseScore 里显示）
     if title:
@@ -651,9 +810,22 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
         score.insert(0, md)
 
     rh_ps, rh_notes = _make_part_staff(rh, ks, numerator, denominator, bpm,
-                                       clef.TrebleClef(), local_keys, measure_ql)
+                                       clef.TrebleClef(), local_keys, measure_ql,
+                                       staccato, perf_norm, accents, dynamics_on, ottava,
+                                       bass_staff=False, clef_changes=clef_changes)
     lh_ps, lh_notes = _make_part_staff(lh, ks, numerator, denominator, bpm,
-                                       clef.BassClef(), local_keys, measure_ql)
+                                       clef.BassClef(), local_keys, measure_ql,
+                                       staccato, perf_norm, accents,
+                                       False,          # dynamics go on the top staff only
+                                       ottava,
+                                       bass_staff=True, clef_changes=clef_changes)
+
+    if slurs:
+        for ps, evs, ns in ((rh_ps, rh, rh_notes), (lh_ps, lh, lh_notes)):
+            for i0, i1 in _slur_segments(evs):
+                sl = spanner.Slur()
+                sl.addSpannedElements(ns[i0][1], ns[i1][1])
+                ps.insert(0, sl)
 
     if pedal_segments:
         _add_pedals(lh_ps, lh_notes, pedal_segments, numerator * 4.0 / denominator)
@@ -680,12 +852,18 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
 
 
 def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
-                     local_keys=None, measure_ql=None):
+                     local_keys=None, measure_ql=None, staccato=True, perf_norm=1.0,
+                     accents=False, dynamics_on=False, ottava=False, bass_staff=False,
+                     clef_changes=False):
     """Build a flat PartStaff (notes at global offsets) plus its note objects.
 
     ``makeMeasures`` is applied by the caller so pedal marks can be added first.
     Each note is spelled with the local key of its measure when available, else
     the global ``ks``.
+
+    Optional notation layers (all off by default, driven by the GUI switches):
+    ``accents`` (velocity peaks), ``dynamics_on`` (p/mp/mf/f per section) and
+    ``ottava`` (8va for a sustained high passage).
     """
     ps = stream.PartStaff()
     ps.partName = "Piano"
@@ -697,14 +875,154 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
     ps.insert(0, meter.TimeSignature(f"{numerator}/{denominator}"))
     ps.insert(0, key.KeySignature(ks))
 
+    # per-measure high-velocity threshold for the accent rule. The AMT's velocity
+    # range is narrow (case01: 64-86), so a fixed multiple of the median never
+    # fires; a per-bar 85th percentile plus an on-beat requirement is stable.
+    measure_vel = {}
+    if accents and measure_ql:
+        buckets = {}
+        for onset, _dur, pitches, _tie in events:
+            mi = int(onset // measure_ql)
+            buckets.setdefault(mi, []).extend(v for _p, _perf, v in pitches)
+        measure_vel = {mi: float(np.percentile(v, 85)) for mi, v in buckets.items()
+                       if len(v) >= 4}
+
     notes = []
-    for onset, dur, pitches, tie_mark in events:
+    onsets = [e[0] for e in events]
+    for i, (onset, dur, pitches, tie_mark) in enumerate(events):
         spell_ks = _local_key_at(onset, ks, local_keys, measure_ql)
-        n = _make_note(pitches, dur, spell_ks, tie_mark)
+        int_pitches = [p for p, _perf, _vel in pitches]
+        perfs = [d for _p, d, _v in pitches]
+        vels = [v for _p, _d, v in pitches]
+        gap_ql = (onsets[i + 1] - onset) if i + 1 < len(onsets) else None
+        n = _make_note(int_pitches, dur, spell_ks, tie_mark, perfs, staccato, gap_ql)
+        if accents and measure_ql and tie_mark is None:
+            thr = measure_vel.get(int(onset // measure_ql))
+            on_beat = abs(onset - round(onset)) < 0.13
+            if thr and on_beat and max(vels) >= thr:
+                _add_accent(n)
         ps.insert(onset, n)
         notes.append((onset, n))
 
+    if dynamics_on and measure_ql:
+        _add_dynamics(ps, events, measure_ql)
+    if ottava and notes:
+        _add_ottava(ps, events, notes, bass_staff)
+    if clef_changes and notes:
+        _add_clef_changes(ps, events, notes, bass_staff)
     return ps, notes
+
+
+def _add_clef_changes(ps, events, notes, bass_staff, min_notes=4, min_span=2.0):
+    """Switch clef for a sustained passage that sits in the other staff's range.
+
+    A bass staff that climbs above A3, or a treble staff that drops below E3, is
+    much easier to read with the other clef. The run must last at least two beats
+    and four notes, and the original clef is restored afterwards.
+    """
+    from music21 import clef as m21clef
+
+    if bass_staff:
+        hit = lambda e: min(p for p, _perf, _v in e[2]) >= 57      # A3
+        new_clef, old_clef = m21clef.TrebleClef(), m21clef.BassClef()
+    else:
+        hit = lambda e: max(p for p, _perf, _v in e[2]) <= 52      # E3
+        new_clef, old_clef = m21clef.BassClef(), m21clef.TrebleClef()
+
+    run = []
+    segs = []
+    for ev, (_onset, _nobj) in zip(events, notes):
+        if hit(ev):
+            run.append(ev)
+        else:
+            if len(run) >= min_notes:
+                segs.append(run)
+            run = []
+    if len(run) >= min_notes:
+        segs.append(run)
+
+    for seg in segs:
+        start, end = seg[0][0], seg[-1][0] + seg[-1][1]
+        if end - start < min_span:
+            continue
+        ps.insert(start, new_clef)
+        ps.insert(end, old_clef)
+
+
+def _add_accent(n):
+    """Add an accent to a note or to every note of a chord."""
+    targets = [n] if isinstance(n, note.Note) else list(n.notes)
+    for t in targets:
+        t.articulations.append(articulations.Accent())
+
+
+def _add_dynamics(ps, events, measure_ql):
+    """One dynamic mark per section (p/mp/mf/f), only where the level changes.
+
+    The levels are the piece's own velocity quartiles, so the marks describe the
+    performance's relative loudness -- which is all a normalized recording can
+    support. A mark is only written when the new level lasts two measures, and
+    never twice in a row, so the score does not fill up with hairpins.
+    """
+    from music21 import dynamics as m21dyn
+
+    starts = sorted({int(e[0] // measure_ql) for e in events})
+    if len(starts) < 2:
+        return
+    per_measure = {}
+    for onset, _dur, pitches, _tie in events:
+        mi = int(onset // measure_ql)
+        per_measure.setdefault(mi, []).extend(v for _p, _perf, v in pitches)
+    means = {mi: float(np.mean(v)) for mi, v in per_measure.items() if v}
+    if not means:
+        return
+    vals = np.array(list(means.values()))
+    q = np.percentile(vals, [25, 50, 75])
+    level = lambda v: 0 if v <= q[0] else 1 if v <= q[1] else 2 if v <= q[2] else 3
+    names = ["p", "mp", "mf", "f"]
+    last, last_at = None, -99
+    order = sorted(means)
+    for idx, mi in enumerate(order):
+        lv = level(means[mi])
+        nxt = level(means[order[idx + 1]]) if idx + 1 < len(order) else lv
+        if lv != nxt or lv == last:      # only when it settles into a new level
+            continue
+        if mi - last_at < 2:
+            continue
+        ps.insert(mi * measure_ql, m21dyn.Dynamic(names[lv]))
+        last, last_at = lv, mi
+
+
+def _add_ottava(ps, events, notes, bass_staff):
+    """Mark a sustained high (or low) passage with 8va / 8vb.
+
+    Only worth it when the passage would otherwise need three or more ledger
+    lines; the threshold is A5 for the treble staff and C3 for the bass.
+    """
+    limit = 55 if bass_staff else 81       # C3 for 8vb, A5 for 8va
+    if bass_staff:
+        cond = lambda e: max(p for p, _perf, _v in e[2]) < limit
+    else:
+        cond = lambda e: min(p for p, _perf, _v in e[2]) > limit
+    run = []
+    segs = []
+    for (ev, (_onset, nobj)) in zip(events, notes):
+        if cond(ev):
+            run.append((ev, nobj))
+        else:
+            if len(run) >= 4:
+                segs.append(run)
+            run = []
+    if len(run) >= 4:
+        segs.append(run)
+    for seg in segs:
+        first, last = seg[0][1], seg[-1][1]
+        if last.offset - first.offset < 2.0:      # shorter than two beats: not worth it
+            continue
+        ott = spanner.Ottava(type="8vb" if bass_staff else "8va",
+                             placement="below" if bass_staff else "above")
+        ott.addSpannedElements(first, last)
+        ps.insert(0, ott)
 
 
 def _merge_pedal_segments(segments, max_gap=1.0):
@@ -860,20 +1178,48 @@ def _local_key_at(onset, ks, local_keys, measure_ql):
     return ks
 
 
-def _make_note(pitches, qlen, ks=0, tie_mark=None):
+def _make_note(pitches, qlen, ks=0, tie_mark=None, perfs=None, staccato=False,
+               gap_ql=None):
+    pitches = [int(p) for p in pitches]
     if len(pitches) == 1:
-        name = _spell_note(int(pitches[0]), ks)
-        n = note.Note(name) if name else note.Note(midi=int(pitches[0]))
+        name = _spell_note(pitches[0], ks)
+        n = note.Note(name) if name else note.Note(midi=pitches[0])
         if tie_mark:
             n.tie = tie.Tie(tie_mark)
     else:
         c = chord.Chord()
         for p in sorted(pitches):
-            name = _spell_note(int(p), ks)
-            c.add(note.Note(name) if name else note.Note(midi=int(p)))
+            name = _spell_note(p, ks)
+            c.add(note.Note(name) if name else note.Note(midi=p))
         n = c
         if tie_mark:
             for nn in c.notes:
                 nn.tie = tie.Tie(tie_mark)
     n.quarterLength = qlen
+    if staccato and tie_mark is None and perfs:
+        _mark_staccato(n, perfs, gap_ql)
     return n
+
+
+def _mark_staccato(n, perfs, gap_ql):
+    """Add a staccato dot when the note was released well before the next onset.
+
+    The signal is *release ratio* -- performed length / distance to the next
+    onset -- not performed/written. Written durations are grid-rounded (a 0.3
+    quarter note becomes 0.25 or 0.5), which makes the written comparison
+    meaningless, while the release ratio directly says "the key came up early".
+
+    On ByteDance AMT output the ratio is ~1.0 for every note (the offsets are
+    sustain-pedal lengths and always run to the next onset), so nothing is
+    marked -- that is a property of the transcription, not of this rule. With a
+    key-off model (or performance MIDI) the ratio drops for detached notes.
+    """
+    if not gap_ql or gap_ql <= 0:
+        return
+    ratio = (sum(perfs) / len(perfs)) / gap_ql
+    if ratio >= 0.6:
+        return
+    cls = articulations.Staccatissimo if ratio < 0.38 else articulations.Staccato
+    targets = [n] if isinstance(n, note.Note) else list(n.notes)
+    for t in targets:
+        t.articulations.append(cls())

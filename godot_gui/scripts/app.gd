@@ -41,6 +41,10 @@ var _cluster_spin: SpinBox
 var _row_hand_split: Control
 var _row_cluster: Control
 var _advanced: ExpandWidget
+var _marks: ExpandWidget
+var _staccato_sw: Switch
+var _slurs_sw: Switch
+var _extra_sw := {}
 var _auto_preview: Switch
 
 var _start_button: Button
@@ -330,6 +334,71 @@ func _build_params_card() -> Control:
 	adv_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_advanced.content.add_child(adv_hint)
 	card.content.add_child(_advanced)
+
+	# ---- 记谱标记（可选，不是每首曲子都合适） ----
+	_marks = ExpandWidget.new()
+	_marks.title = "记谱标记（可选）"
+	_marks.expanded = true
+
+	var marks_hint := Label.new()
+	marks_hint.text = "这些标记不是每首曲子都合适，按需开关。关掉后谱面更干净。"
+	marks_hint.theme_type_variation = "Caption"
+	marks_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_marks.content.add_child(marks_hint)
+
+	var st_row := HBoxContainer.new()
+	var st_label := Label.new()
+	st_label.text = "跳音（断奏点）"
+	st_label.theme_type_variation = "Subtitle"
+	st_row.add_child(st_label)
+	var st_spacer := Control.new()
+	st_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	st_row.add_child(st_spacer)
+	_staccato_sw = Switch.new()
+	_staccato_sw.tooltip_text = "实际发声明显短于记谱时值的音，加小圆点。依赖「手指离键」的时长，当前 AMT 输出偏长，命中会比较保守"
+	_staccato_sw.toggled.connect(func(_on: bool) -> void: _on_params_changed())
+	st_row.add_child(_staccato_sw)
+	_marks.content.add_child(st_row)
+
+	var sl_row := HBoxContainer.new()
+	var sl_label := Label.new()
+	sl_label.text = "圆滑线（乐句连线）"
+	sl_label.theme_type_variation = "Subtitle"
+	sl_row.add_child(sl_label)
+	var sl_spacer := Control.new()
+	sl_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	sl_row.add_child(sl_spacer)
+	_slurs_sw = Switch.new()
+	_slurs_sw.tooltip_text = "把没有断开的连续音连成一条乐句弧线（3~8 音）。和弦密集的段落可能显得偏多"
+	_slurs_sw.toggled.connect(func(_on: bool) -> void: _on_params_changed())
+	sl_row.add_child(_slurs_sw)
+	_marks.content.add_child(sl_row)
+
+	# 重音 / 力度 / 8va：默认关，曲子合适时再开
+	var extra := [
+		["重音（>）", "accent", "把同一小节里明显更响的音标上重音（AMT 力度范围窄，只在节拍位置判断）"],
+		["力度记号（p/mf/f）", "dynamics", "按段落平均力度写 p/mp/mf/f；只写在上行谱表，只在换档时写"],
+		["8va / 8vb", "ottava", "持续偏高（或偏低）的段落用八度线，减少加线"],
+		["谱号变化", "clef_changes", "左手持续偏高（或右手偏低）的段落换成另一行谱号，减少加线"],
+	]
+	_extra_sw = {}
+	for spec in extra:
+		var row := HBoxContainer.new()
+		var lab := Label.new()
+		lab.text = str(spec[0])
+		lab.theme_type_variation = "Subtitle"
+		row.add_child(lab)
+		var sp := Control.new()
+		sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(sp)
+		var sw := Switch.new()
+		sw.tooltip_text = str(spec[2])
+		sw.toggled.connect(func(_on: bool) -> void: _on_params_changed())
+		row.add_child(sw)
+		_marks.content.add_child(row)
+		_extra_sw[str(spec[1])] = sw
+
+	card.content.add_child(_marks)
 
 	# ---- 自动预览开关 ----
 	var auto_row := HBoxContainer.new()
@@ -951,6 +1020,11 @@ func _collect_params() -> Dictionary:
 	args["hand_split_method"] = str(_hand_method.get_item_metadata(_hand_method.selected))
 	args["hand_split"] = int(_hand_split_spin.value)
 	args["cluster_window"] = snappedf(_cluster_spin.value, 0.1)
+	args["staccato"] = _staccato_sw.is_pressed() if _staccato_sw else true
+	args["slurs"] = _slurs_sw.is_pressed() if _slurs_sw else true
+	for key in ["accents", "dynamics", "ottava", "clef_changes"]:
+		if _extra_sw.has(key):
+			args[key] = _extra_sw[key].is_pressed()
 	return args
 
 
@@ -999,6 +1073,12 @@ func _load_config() -> void:
 	_select_option_meta(_hand_method, str(c.get_value(_CFG, "hand_split_method", "dp")))
 	_hand_split_spin.value = float(c.get_value(_CFG, "hand_split", 60))
 	_cluster_spin.value = float(c.get_value(_CFG, "cluster_window", 4.0))
+	if _staccato_sw:
+		_staccato_sw.set_pressed_no_signal(bool(c.get_value(_CFG, "staccato", true)))
+	if _slurs_sw:
+		_slurs_sw.set_pressed_no_signal(bool(c.get_value(_CFG, "slurs", true)))
+	for key in _extra_sw:
+		_extra_sw[key].set_pressed_no_signal(bool(c.get_value(_CFG, key, false)))
 	_auto_preview.set_pressed_no_signal(bool(c.get_value(_CFG, "auto_preview", true)))
 	_fit_mode = str(c.get_value(_CFG, "fit_mode", "page"))
 	_zoom = float(c.get_value(_CFG, "zoom", 1.0))
@@ -1048,6 +1128,12 @@ func _write_config() -> void:
 	c.set_value(_CFG, "hand_split_method", str(_hand_method.get_item_metadata(_hand_method.selected)))
 	c.set_value(_CFG, "hand_split", int(_hand_split_spin.value))
 	c.set_value(_CFG, "cluster_window", snappedf(_cluster_spin.value, 0.1))
+	if _staccato_sw:
+		c.set_value(_CFG, "staccato", _staccato_sw.is_pressed())
+	if _slurs_sw:
+		c.set_value(_CFG, "slurs", _slurs_sw.is_pressed())
+	for key in _extra_sw:
+		c.set_value(_CFG, key, _extra_sw[key].is_pressed())
 	c.set_value(_CFG, "auto_preview", _auto_preview.is_pressed())
 	c.set_value(_CFG, "fit_mode", _fit_mode)
 	c.set_value(_CFG, "zoom", _zoom)
@@ -1286,6 +1372,12 @@ func _update_actions() -> void:
 	_hand_method.disabled = busy
 	_hand_split_spin.editable = not busy
 	_cluster_spin.editable = not busy
+	if _staccato_sw:
+		_staccato_sw.disabled = busy
+	if _slurs_sw:
+		_slurs_sw.disabled = busy
+	for key in _extra_sw:
+		_extra_sw[key].disabled = busy
 	_auto_preview.disabled = busy
 
 

@@ -30,6 +30,19 @@ def main(argv=None):
                    help='time signature, e.g. "3/4" or "6/8" (else auto-detect simple meters)')
     p.add_argument("--key", dest="key_spec", type=str, default=None,
                    help='key: int sharps/flats (e.g. 2) or a name (e.g. "D", "b")')
+    p.add_argument("--no-staccato", action="store_true",
+                   help="do not write staccato marks (default: on; needs key-off "
+                        "durations, so it is conservative)")
+    p.add_argument("--no-slurs", action="store_true",
+                   help="do not write phrase slurs (default: on)")
+    p.add_argument("--accents", action="store_true",
+                   help="write accents on velocity peaks (off by default)")
+    p.add_argument("--dynamics", action="store_true",
+                   help="write p/mp/mf/f per section (off by default)")
+    p.add_argument("--ottava", action="store_true",
+                   help="write 8va/8vb for sustained high/low passages (off by default)")
+    p.add_argument("--clef-changes", action="store_true",
+                   help="switch clef for passages that sit in the other staff's range")
     args = p.parse_args(argv)
 
     inp = Path(args.input)
@@ -42,6 +55,9 @@ def main(argv=None):
             hand_split=args.hand_split, tempo=args.tempo, time_sig=args.time_sig,
             key_spec=args.key_spec, hand_split_method=args.hand_split_method,
             cluster_window=args.cluster_window, downbeat_method=args.downbeat_method,
+            staccato=not args.no_staccato, slurs=not args.no_slurs,
+            accents=args.accents, dynamics=args.dynamics, ottava=args.ottava,
+            clef_changes=args.clef_changes,
         )
     except FileNotFoundError as e:
         print(e)

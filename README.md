@@ -120,9 +120,19 @@ python -m audio2score input.wav -o out_dir --hand-split 60
 
 # 下拍跟踪器（默认 madmom；beatthis 为 MIT 许可备选，但下拍/拍号精度略低）
 python -m audio2score input.wav -o out_dir --downbeat-method beatthis
+
+# 不写可选记谱标记（默认都会写：跳音点、乐句圆滑线）
+python -m audio2score input.wav -o out_dir --no-staccato --no-slurs
+
+# 再打开其余可选标记（默认关，不是每首曲子都合适）
+python -m audio2score input.wav -o out_dir --accents --dynamics --ottava --clef-changes
 ```
 
-> 记谱已支持：四分三连音 / 五连音 / 六连音（自动检测，含八分三连音）；跨小节长音自动切成 tie；复合拍（6/8 等）自动识别分母（保守启发式，`--time-sig` 仍可手动覆盖）；调性拼写（变调 / 借调感知）；量化支持到 32 分音符。
+> 可选标记：**跳音**（发声早于下一个音）、**圆滑线**（不断开的乐句）、**重音**（小节内力度峰值）、
+> **力度记号** p/mp/mf/f（段落平均）、**8va/8vb**（持续偏高/偏低）、**谱号变化**（左手走高或右手走低）。
+> GUI 的「记谱标记（可选）」卡片里也是这六个开关。
+
+> 记谱已支持：四分三连音 / 五连音 / 六连音（自动检测，含八分三连音）；跨小节长音自动切成 tie；复合拍（6/8 等）自动识别分母（保守启发式，`--time-sig` 仍可手动覆盖）；调性拼写（变调 / 借调感知）；量化支持到 32 分音符；**跳音点（staccato）与圆滑线（slur）**（可选，GUI 里也有开关）。
 
 ### GUI（Godot，推荐）
 
