@@ -46,7 +46,7 @@ def main(argv=None):
     p.add_argument("--clef-changes", action="store_true",
                    help="switch clef for passages that sit in the other staff's range")
     p.add_argument("--octave-clef", action="store_true",
-                   help="write 8va/8vb octave clefs for far-out passages "
+                   help="write 8va/8vb/15ma/15mb octave clefs for far-out passages "
                         "(only takes effect with --clef-changes)")
     args = p.parse_args(argv)
 

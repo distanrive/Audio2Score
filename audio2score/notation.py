@@ -1017,24 +1017,18 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
     onsets = [e[0] for e in events]
     for i, (onset, dur, pitches, tie_mark) in enumerate(events):
         spell_ks = _local_key_at(onset, ks, local_keys, measure_ql)
-        # transpose notes inside an octave-clef segment: the octave clef shifts
-        # written vs sounding pitch, so the note must be written an octave closer.
-        shift = 0
-        for seg_start, seg_end, seg_shift, _oct_change in octave_segs:
-            if seg_start <= onset < seg_end:
-                shift = seg_shift
-                break
-        int_pitches = [p + shift for p, _perf, _vel in pitches]
+        # The octave clef carries the octave change itself (clef-octave-change);
+        # keep the note at its original pitch -- shifting it here would double up
+        # with the renderer's own octave transposition.
+        int_pitches = [p for p, _perf, _vel in pitches]
         perfs = [d for _p, d, _v in pitches]
         vels = [v for _p, _d, v in pitches]
         gap_ql = (onsets[i + 1] - onset) if i + 1 < len(onsets) else None
         n = _make_note(int_pitches, dur, spell_ks, tie_mark, perfs, staccato, gap_ql)
         if roll_sigs and isinstance(n, chord.Chord) and len(n.notes) >= 2:
             onset_sec = onset * (60.0 / bpm)
-            # ``roll_sigs`` stores the *original* (pre-octave-clef) pitch set from
-            # ``_detect_rolls``, so match against the un-shifted ``pitches`` -- an
-            # octave-clef segment shifts ``int_pitches`` away and would otherwise
-            # never match, silently dropping the arpeggio mark.
+            # ``roll_sigs`` stores the original pitch set from ``_detect_rolls``,
+            # which matches the (un-transposed) ``pitches`` written here.
             cset = frozenset(p for p, _perf, _vel in pitches)
             for _sig_onset, sig_pitches in roll_sigs:
                 if sig_pitches <= cset and abs(onset_sec - _sig_onset) < 0.2:
@@ -1055,12 +1049,12 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
     if clef_changes and notes:
         _add_clef_changes(ps, events, notes, bass_staff)
     if octave_segs:
-        for seg_start, seg_end, _shift, oct_change in octave_segs:
+        for seg_start, seg_end, oct_change in octave_segs:
             if seg_start <= 1e-9:
                 # segment starts at the very beginning: fold the octave change
                 # into the initial clef. Inserting a second clef at offset 0
                 # would collide with it and music21 would silently drop the
-                # octave clef, leaving every note sounding a whole octave off.
+                # octave clef, leaving the passage unmarked.
                 clef_obj.octaveChange = oct_change
             else:
                 ps.insert(seg_start, _octave_clef(oct_sign, oct_change))
@@ -1137,17 +1131,14 @@ def _octave_clef_segments(events, bass_staff, min_notes=4, min_span=2.0):
     """Find sustained passages far above/below the staff for an octave clef.
 
     Returns ``(segments, old_clef_cls)`` where ``segments`` is a list of
-    ``(start_ql, end_ql, octave_shift, octave_change)`` and ``old_clef_cls`` is
-    the plain clef class to restore after each segment. The caller transposes
-    notes inside a segment by ``octave_shift`` and inserts a clef carrying
+    ``(start_ql, end_ql, octave_change)`` and ``old_clef_cls`` is the plain clef
+    class to restore after each segment. The caller inserts a clef carrying
     ``octave_change`` (see :func:`_octave_clef`) at ``start_ql`` and
-    ``old_clef_cls()`` at ``end_ql`` (an octave clef shifts written vs sounding
-    pitch, unlike a plain clef change).
+    ``old_clef_cls()`` at ``end_ql``. Note pitches are left untouched: the octave
+    clef itself expresses the written/sounding octave relationship.
 
-    Both octave amounts are recognised. Writing a passage that sits two octaves
-    past the staff with a single-octave clef leaves every note still one octave
-    too far from the staff to read comfortably, so the amount is chosen from how
-    far out the passage actually reaches:
+    Both octave amounts are recognised, chosen from how far out the passage
+    actually reaches:
       * 8va / 8vb   (octave_change = +1 / -1): one octave past the staff.
       * 15ma / 15mb (octave_change = +2 / -2): two octaves past the staff --
         a treble line that reaches C7+, or a bass line that reaches C1.
@@ -1179,17 +1170,17 @@ def _octave_clef_segments(events, bass_staff, min_notes=4, min_span=2.0):
             continue
         if bass_staff:
             low = min(p for e in seg for p, _perf, _v in e[2])
-            if low <= 24:            # C1 or lower: 15mb (write two octaves higher)
-                shift, octave_change = +24, -2
-            else:                    # 8vb (write one octave higher)
-                shift, octave_change = +12, -1
+            if low <= 24:            # C1 or lower: 15mb
+                octave_change = -2
+            else:                    # 8vb
+                octave_change = -1
         else:
             high = max(p for e in seg for p, _perf, _v in e[2])
-            if high >= 96:           # C7 or higher: 15ma (write two octaves lower)
-                shift, octave_change = -24, +2
-            else:                    # 8va (write one octave lower)
-                shift, octave_change = -12, +1
-        out.append((start, end, shift, octave_change))
+            if high >= 96:           # C7 or higher: 15ma
+                octave_change = +2
+            else:                    # 8va
+                octave_change = +1
+        out.append((start, end, octave_change))
     return out, old_clef
 
 

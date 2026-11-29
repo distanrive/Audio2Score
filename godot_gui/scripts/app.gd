@@ -417,14 +417,14 @@ func _build_params_card() -> Control:
 	# 八度谱号：谱号变化的子选项，只有开启「谱号变化」才可选
 	var oct_row := HBoxContainer.new()
 	var oct_lab := Label.new()
-	oct_lab.text = "　八度谱号（8va / 8vb）"
+	oct_lab.text = "　八度谱号（8va / 8vb / 15ma / 15mb）"
 	oct_lab.theme_type_variation = "Subtitle"
 	oct_row.add_child(oct_lab)
 	var oct_sp := Control.new()
 	oct_sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	oct_row.add_child(oct_sp)
 	_octave_clef_sw = Switch.new()
-	_octave_clef_sw.tooltip_text = "持续过高（右手）或过低（左手）的段落改用 8va/8vb 谱号，写近一个八度、减少加线。需先开启上面的「谱号变化」"
+	_octave_clef_sw.tooltip_text = "持续过高（右手）或过低（左手）的段落改用 8va/8vb（或倍高/倍低 15ma/15mb）谱号：音符本身不动，由谱号上的 8/15 标记承担移调。需先开启上面的「谱号变化」"
 	_octave_clef_sw.toggled.connect(func(_on: bool) -> void: _on_params_changed())
 	oct_row.add_child(_octave_clef_sw)
 	_marks.content.add_child(oct_row)
