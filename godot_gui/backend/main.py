@@ -207,6 +207,7 @@ def build_score(midi_path: str, out_xml: str, *, tempo, downbeats, beats_per_bar
         dynamics_on=bool(params.get("dynamics", False)),
         ottava=bool(params.get("ottava", False)),
         clef_changes=bool(params.get("clef_changes", False)),
+        octave_clef=bool(params.get("octave_clef", False)),
     )
     return out_xml
 
@@ -308,6 +309,7 @@ class Session:
             "dynamics": _bool(args.get("dynamics"), False),
             "ottava": _bool(args.get("ottava"), False),
             "clef_changes": _bool(args.get("clef_changes"), False),
+            "octave_clef": _bool(args.get("octave_clef"), False),
         }
 
     # ---- 转谱（音频 → MIDI → 乐谱 → 预览） ----

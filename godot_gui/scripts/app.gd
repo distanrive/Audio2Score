@@ -45,6 +45,7 @@ var _marks: ExpandWidget
 var _staccato_sw: Switch
 var _slurs_sw: Switch
 var _arpeggio_sw: Switch
+var _octave_clef_sw: Switch
 var _extra_sw := {}
 var _auto_preview: Switch
 
@@ -412,6 +413,21 @@ func _build_params_card() -> Control:
 		row.add_child(sw)
 		_marks.content.add_child(row)
 		_extra_sw[str(spec[1])] = sw
+
+	# 八度谱号：谱号变化的子选项，只有开启「谱号变化」才可选
+	var oct_row := HBoxContainer.new()
+	var oct_lab := Label.new()
+	oct_lab.text = "　八度谱号（8va / 8vb）"
+	oct_lab.theme_type_variation = "Subtitle"
+	oct_row.add_child(oct_lab)
+	var oct_sp := Control.new()
+	oct_sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	oct_row.add_child(oct_sp)
+	_octave_clef_sw = Switch.new()
+	_octave_clef_sw.tooltip_text = "持续过高（右手）或过低（左手）的段落改用 8va/8vb 谱号，写近一个八度、减少加线。需先开启上面的「谱号变化」"
+	_octave_clef_sw.toggled.connect(func(_on: bool) -> void: _on_params_changed())
+	oct_row.add_child(_octave_clef_sw)
+	_marks.content.add_child(oct_row)
 
 	card.content.add_child(_marks)
 
@@ -1041,7 +1057,20 @@ func _collect_params() -> Dictionary:
 	for key in ["accents", "dynamics", "ottava", "clef_changes"]:
 		if _extra_sw.has(key):
 			args[key] = _extra_sw[key].is_pressed()
+	if _octave_clef_sw:
+		args["octave_clef"] = _octave_clef_sw.is_pressed()
 	return args
+
+
+## 八度谱号是「谱号变化」的子选项：谱号变化关掉时禁用并强制关。
+func _sync_octave_clef_sw() -> void:
+	if _octave_clef_sw == null or not _extra_sw.has("clef_changes"):
+		return
+	var clef_on: bool = _extra_sw["clef_changes"].is_pressed()
+	var busy: bool = _busy_kind != ""
+	_octave_clef_sw.disabled = busy or not clef_on
+	if not clef_on:
+		_octave_clef_sw.set_pressed_no_signal(false)
 
 
 ## 参数改动：记忆 + 必要时自动「只重新记谱」刷新预览。
@@ -1049,6 +1078,7 @@ func _on_params_changed() -> void:
 	if _loading:
 		return
 	_update_advanced_visibility()
+	_sync_octave_clef_sw()
 	_save_config()
 	if _midi_path == "" or _busy_kind != "":
 		return
@@ -1097,6 +1127,8 @@ func _load_config() -> void:
 		_arpeggio_sw.set_pressed_no_signal(bool(c.get_value(_CFG, "arpeggio", true)))
 	for key in _extra_sw:
 		_extra_sw[key].set_pressed_no_signal(bool(c.get_value(_CFG, key, false)))
+	if _octave_clef_sw:
+		_octave_clef_sw.set_pressed_no_signal(bool(c.get_value(_CFG, "octave_clef", false)))
 	_auto_preview.set_pressed_no_signal(bool(c.get_value(_CFG, "auto_preview", true)))
 	_fit_mode = str(c.get_value(_CFG, "fit_mode", "page"))
 	_zoom = float(c.get_value(_CFG, "zoom", 1.0))
@@ -1106,6 +1138,7 @@ func _load_config() -> void:
 	_pages_box.vertical = (_layout == _LAYOUT_V)
 	_sync_layout_buttons()
 	_update_advanced_visibility()
+	_sync_octave_clef_sw()
 
 	var last_audio := str(c.get_value(_CFG, "last_audio", ""))
 	if last_audio != "" and FileAccess.file_exists(last_audio):
@@ -1154,6 +1187,8 @@ func _write_config() -> void:
 		c.set_value(_CFG, "arpeggio", _arpeggio_sw.is_pressed())
 	for key in _extra_sw:
 		c.set_value(_CFG, key, _extra_sw[key].is_pressed())
+	if _octave_clef_sw:
+		c.set_value(_CFG, "octave_clef", _octave_clef_sw.is_pressed())
 	c.set_value(_CFG, "auto_preview", _auto_preview.is_pressed())
 	c.set_value(_CFG, "fit_mode", _fit_mode)
 	c.set_value(_CFG, "zoom", _zoom)
@@ -1401,6 +1436,7 @@ func _update_actions() -> void:
 	for key in _extra_sw:
 		_extra_sw[key].disabled = busy
 	_auto_preview.disabled = busy
+	_sync_octave_clef_sw()
 
 
 # ================================================================ 结果展示

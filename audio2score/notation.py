@@ -50,7 +50,7 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
                      downbeats=None, beats=None, beats_per_bar=None, hand_split_method="dp",
                      cluster_window=4.0, staccato=True, slurs=True,
                      split_half_bar=True, arpeggio=True, accents=False, dynamics_on=False,
-                     ottava=False, clef_changes=False):
+                     ottava=False, clef_changes=False, octave_clef=False):
     """Convert a (transcribed) MIDI file to a grand-staff MusicXML score.
 
     ``tempo`` (bpm), ``time_sig`` (int => ``N/4``, or ``"N/D"`` e.g. ``"17/8"``)
@@ -223,7 +223,8 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
                             local_keys, measure_ql, Path(midi_path).stem,
                             staccato=staccato, slurs=slurs,
                             accents=accents, dynamics_on=dynamics_on, ottava=ottava,
-                            clef_changes=clef_changes, roll_sigs=roll_sigs)
+                            clef_changes=clef_changes, octave_clef=octave_clef,
+                            roll_sigs=roll_sigs)
     # 原子写出：先写同目录临时文件再 os.replace，避免目标文件被占用（MuseScore 打开中）时
     # 留下半截乐谱；``_strip_pedal_numbers`` 的「读回再写」也合并到同一次写出里。
     out_path = Path(out_path)
@@ -905,7 +906,7 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
                     local_keys=None, measure_ql=None, title=None,
                     staccato=True, slurs=True,
                     accents=False, dynamics_on=False, ottava=False, clef_changes=False,
-                    roll_sigs=None):
+                    octave_clef=False, roll_sigs=None):
     score = stream.Score()
     # 标题：去掉 music21 默认的 "Music21 Fragment"，用音频文件名（预览图 / MuseScore 里显示）
     if title:
@@ -918,14 +919,14 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
                                        clef.TrebleClef(), local_keys, measure_ql,
                                        staccato, accents, dynamics_on, ottava,
                                        bass_staff=False, clef_changes=clef_changes,
-                                       roll_sigs=roll_sigs)
+                                       octave_clef=octave_clef, roll_sigs=roll_sigs)
     lh_ps, lh_notes = _make_part_staff(lh, ks, numerator, denominator, bpm,
                                        clef.BassClef(), local_keys, measure_ql,
                                        staccato, accents,
                                        False,          # dynamics go on the top staff only
                                        ottava,
                                        bass_staff=True, clef_changes=clef_changes,
-                                       roll_sigs=roll_sigs)
+                                       octave_clef=octave_clef, roll_sigs=roll_sigs)
 
     if slurs:
         for ps, evs, ns in ((rh_ps, rh, rh_notes), (lh_ps, lh, lh_notes)):
@@ -969,7 +970,7 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
 def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
                      local_keys=None, measure_ql=None, staccato=True,
                      accents=False, dynamics_on=False, ottava=False, bass_staff=False,
-                     clef_changes=False, roll_sigs=None):
+                     clef_changes=False, octave_clef=False, roll_sigs=None):
     """Build a flat PartStaff (notes at global offsets) plus its note objects.
 
     ``makeMeasures`` is applied by the caller so pedal marks can be added first.
@@ -1002,18 +1003,39 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
         measure_vel = {mi: float(np.percentile(v, 85)) for mi, v in buckets.items()
                        if len(v) >= 4}
 
+    # 8va/8vb/15ma/15mb octave-clef segments: a sustained passage far above the
+    # treble staff (or far below the bass staff) is written closer to the staff
+    # and marked with an octave-transposing clef. Requires clef_changes to be on
+    # (it is a sub-option).
+    octave_segs = []
+    oct_old = None
+    oct_sign = "F" if bass_staff else "G"
+    if octave_clef and clef_changes and events:
+        octave_segs, oct_old = _octave_clef_segments(events, bass_staff)
+
     notes = []
     onsets = [e[0] for e in events]
     for i, (onset, dur, pitches, tie_mark) in enumerate(events):
         spell_ks = _local_key_at(onset, ks, local_keys, measure_ql)
-        int_pitches = [p for p, _perf, _vel in pitches]
+        # transpose notes inside an octave-clef segment: the octave clef shifts
+        # written vs sounding pitch, so the note must be written an octave closer.
+        shift = 0
+        for seg_start, seg_end, seg_shift, _oct_change in octave_segs:
+            if seg_start <= onset < seg_end:
+                shift = seg_shift
+                break
+        int_pitches = [p + shift for p, _perf, _vel in pitches]
         perfs = [d for _p, d, _v in pitches]
         vels = [v for _p, _d, v in pitches]
         gap_ql = (onsets[i + 1] - onset) if i + 1 < len(onsets) else None
         n = _make_note(int_pitches, dur, spell_ks, tie_mark, perfs, staccato, gap_ql)
         if roll_sigs and isinstance(n, chord.Chord) and len(n.notes) >= 2:
             onset_sec = onset * (60.0 / bpm)
-            cset = frozenset(int_pitches)
+            # ``roll_sigs`` stores the *original* (pre-octave-clef) pitch set from
+            # ``_detect_rolls``, so match against the un-shifted ``pitches`` -- an
+            # octave-clef segment shifts ``int_pitches`` away and would otherwise
+            # never match, silently dropping the arpeggio mark.
+            cset = frozenset(p for p, _perf, _vel in pitches)
             for _sig_onset, sig_pitches in roll_sigs:
                 if sig_pitches <= cset and abs(onset_sec - _sig_onset) < 0.2:
                     n.expressions.append(expressions.ArpeggioMark("normal"))
@@ -1032,6 +1054,17 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
         _add_ottava(ps, events, notes, bass_staff)
     if clef_changes and notes:
         _add_clef_changes(ps, events, notes, bass_staff)
+    if octave_segs:
+        for seg_start, seg_end, _shift, oct_change in octave_segs:
+            if seg_start <= 1e-9:
+                # segment starts at the very beginning: fold the octave change
+                # into the initial clef. Inserting a second clef at offset 0
+                # would collide with it and music21 would silently drop the
+                # octave clef, leaving every note sounding a whole octave off.
+                clef_obj.octaveChange = oct_change
+            else:
+                ps.insert(seg_start, _octave_clef(oct_sign, oct_change))
+            ps.insert(seg_end, oct_old())
     return ps, notes
 
 
@@ -1071,6 +1104,93 @@ def _add_clef_changes(ps, events, notes, bass_staff, min_notes=4, min_span=2.0):
         #（多段换谱号时复用同一对象会抛 "already found in this Stream"）。
         ps.insert(start, new_clef())
         ps.insert(end, old_clef())
+
+
+def _octave_clef(sign, octave_change):
+    """Return a fresh octave-transposing clef.
+
+    ``sign`` is ``"G"`` (treble) or ``"F"`` (bass); ``octave_change`` is how many
+    octaves the clef shifts the *sounding* pitch relative to the written one
+    (+1 = 8va, -1 = 8vb, +2 = 15ma, -2 = 15mb). music21 ships classes only for
+    the single-octave cases (Treble8vaClef etc.), so the double-octave clefs are
+    built by setting ``octaveChange`` on the plain clef.
+    """
+    from music21 import clef as m21clef
+
+    if sign == "G":
+        if octave_change == 1:
+            return m21clef.Treble8vaClef()
+        if octave_change == -1:
+            return m21clef.Treble8vbClef()
+        c = m21clef.TrebleClef()
+    else:
+        if octave_change == 1:
+            return m21clef.Bass8vaClef()
+        if octave_change == -1:
+            return m21clef.Bass8vbClef()
+        c = m21clef.BassClef()
+    c.octaveChange = octave_change
+    return c
+
+
+def _octave_clef_segments(events, bass_staff, min_notes=4, min_span=2.0):
+    """Find sustained passages far above/below the staff for an octave clef.
+
+    Returns ``(segments, old_clef_cls)`` where ``segments`` is a list of
+    ``(start_ql, end_ql, octave_shift, octave_change)`` and ``old_clef_cls`` is
+    the plain clef class to restore after each segment. The caller transposes
+    notes inside a segment by ``octave_shift`` and inserts a clef carrying
+    ``octave_change`` (see :func:`_octave_clef`) at ``start_ql`` and
+    ``old_clef_cls()`` at ``end_ql`` (an octave clef shifts written vs sounding
+    pitch, unlike a plain clef change).
+
+    Both octave amounts are recognised. Writing a passage that sits two octaves
+    past the staff with a single-octave clef leaves every note still one octave
+    too far from the staff to read comfortably, so the amount is chosen from how
+    far out the passage actually reaches:
+      * 8va / 8vb   (octave_change = +1 / -1): one octave past the staff.
+      * 15ma / 15mb (octave_change = +2 / -2): two octaves past the staff --
+        a treble line that reaches C7+, or a bass line that reaches C1.
+    """
+    from music21 import clef as m21clef
+
+    if bass_staff:
+        hit = lambda e: max(p for p, _perf, _v in e[2]) <= 36      # C2: whole chord at/below C2
+        old_clef = m21clef.BassClef
+    else:
+        hit = lambda e: min(p for p, _perf, _v in e[2]) >= 84      # C6: whole chord at/above C6
+        old_clef = m21clef.TrebleClef
+
+    run, segs = [], []
+    for ev in events:
+        if hit(ev):
+            run.append(ev)
+        else:
+            if len(run) >= min_notes:
+                segs.append(run)
+            run = []
+    if len(run) >= min_notes:
+        segs.append(run)
+
+    out = []
+    for seg in segs:
+        start, end = seg[0][0], seg[-1][0] + seg[-1][1]
+        if end - start < min_span:
+            continue
+        if bass_staff:
+            low = min(p for e in seg for p, _perf, _v in e[2])
+            if low <= 24:            # C1 or lower: 15mb (write two octaves higher)
+                shift, octave_change = +24, -2
+            else:                    # 8vb (write one octave higher)
+                shift, octave_change = +12, -1
+        else:
+            high = max(p for e in seg for p, _perf, _v in e[2])
+            if high >= 96:           # C7 or higher: 15ma (write two octaves lower)
+                shift, octave_change = -24, +2
+            else:                    # 8va (write one octave lower)
+                shift, octave_change = -12, +1
+        out.append((start, end, shift, octave_change))
+    return out, old_clef
 
 
 def _add_accent(n):

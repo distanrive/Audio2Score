@@ -39,6 +39,7 @@ Audio2Score 面向「想把手上的钢琴录音 / 演奏音频变成可编辑�
 | 力度记号 p/mp/mf/f | 按段落平均力度 | 关 |
 | 8va / 8vb | 持续偏高 / 偏低的段落 | 关 |
 | 谱号变化 | 左手走高 / 右手走低时换谱号 | 关 |
+| 　八度谱号（8va/8vb 谱号） | 持续过高 / 过低的段落用八度谱号（写近一个八度）｜需先开「谱号变化」 | 关 |
 
 ### 🖥️ 实时调参的图形界面
 Godot 4 前端 + 本地后端：拖入音频 → 转谱 → 乐谱预览（MuseScore 渲染 PNG）。转谱完成后**改参数 1 秒内重新记谱并刷新预览**，不用重新识别音频。支持翻页 / 缩放 / 三种显示模式，一键在 MuseScore 中打开做最终微调。
@@ -96,6 +97,7 @@ python -m audio2score input.wav -o out_dir --accents --dynamics --ottava --clef-
 | `--downbeat-method madmom\|beatthis` | 节拍/下拍跟踪器（默认 madmom；beatthis 为 MIT 许可备选） |
 | `--no-staccato` / `--no-slurs` / `--no-arpeggio` | 关掉跳音点 / 圆滑线 / 琶音 |
 | `--accents` / `--dynamics` / `--ottava` / `--clef-changes` | 打开重音 / 力度 / 8va / 谱号变化 |
+| `--octave-clef` | 八度谱号（8va/8vb，需配合 `--clef-changes`） |
 | `--cpu` | 强制 CPU 推理（默认有 CUDA 就用 GPU） |
 
 ---

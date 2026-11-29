@@ -13,7 +13,7 @@ def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=F
                         key_spec=None, hand_split_method="dp", cluster_window=4.0,
                         downbeat_method="madmom", staccato=True, slurs=True,
                         arpeggio=True, accents=False, dynamics=False, ottava=False,
-                        clef_changes=False):
+                        clef_changes=False, octave_clef=False):
     """Transcribe ``audio_path`` to MIDI and/or MusicXML.
 
     By default both files are kept. ``midi_only=True`` skips MusicXML;
@@ -61,7 +61,7 @@ def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=F
                          cluster_window=cluster_window,
                          staccato=staccato, slurs=slurs, arpeggio=arpeggio,
                          accents=accents, dynamics_on=dynamics, ottava=ottava,
-                         clef_changes=clef_changes)
+                         clef_changes=clef_changes, octave_clef=octave_clef)
         result["musicxml"] = str(xml_path)
         if musicxml_only:
             midi_path.unlink(missing_ok=True)

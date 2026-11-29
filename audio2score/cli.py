@@ -45,6 +45,9 @@ def main(argv=None):
                    help="write 8va/8vb for sustained high/low passages (off by default)")
     p.add_argument("--clef-changes", action="store_true",
                    help="switch clef for passages that sit in the other staff's range")
+    p.add_argument("--octave-clef", action="store_true",
+                   help="write 8va/8vb octave clefs for far-out passages "
+                        "(only takes effect with --clef-changes)")
     args = p.parse_args(argv)
 
     inp = Path(args.input)
@@ -60,7 +63,7 @@ def main(argv=None):
             staccato=not args.no_staccato, slurs=not args.no_slurs,
             arpeggio=not args.no_arpeggio,
             accents=args.accents, dynamics=args.dynamics, ottava=args.ottava,
-            clef_changes=args.clef_changes,
+            clef_changes=args.clef_changes, octave_clef=args.octave_clef,
         )
     except FileNotFoundError as e:
         print(e)
