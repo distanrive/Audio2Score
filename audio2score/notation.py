@@ -13,6 +13,7 @@ Still TODO:
 """
 
 import math
+import os
 import re
 from pathlib import Path
 
@@ -129,10 +130,17 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
                 i0 = int(np.argmin(np.abs(beats - float(downbeats[0]))))
             else:
                 i0 = 0
-            anchors = beats[i0:] - beats[i0]
+            # ``_warp_to_grid`` already maps db[0] -> time 0 (and compares anchors
+            # against the *raw* event times via searchsorted), so keep the anchors
+            # in the same time frame as the events. Subtracting beats[i0] here
+            # would shift every note by one (partial) beat and fold the anacrusis
+            # into the first downbeat.
+            anchors = beats[i0:]
             step_sec = (measure_sec / numerator)      # one beat on the output grid
-    elif downbeats is not None and len(downbeats) >= 2:
-        anchors = np.asarray(downbeats, dtype=float) - float(downbeats[0])
+    if anchors is None and downbeats is not None and len(downbeats) >= 2:
+        # no usable per-beat anchors (no beats, or the beats trust check failed):
+        # fall back to one anchor per measure.
+        anchors = np.asarray(downbeats, dtype=float)
 
     if anchors is not None and len(anchors) >= 2:
         raw_events = _warp_to_grid(raw_events, anchors, step_sec)
@@ -202,11 +210,15 @@ def midi_to_musicxml(midi_path, out_path, *, audio=None, sr=16000, hand_split=60
     score = _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments,
                             local_keys, measure_ql, Path(midi_path).stem,
                             staccato=staccato, slurs=slurs,
-                            perf_norm=_perf_norm(rh, lh),
                             accents=accents, dynamics_on=dynamics_on, ottava=ottava,
                             clef_changes=clef_changes)
-    score.write("musicxml", fp=str(out_path))
-    _strip_pedal_numbers(str(out_path))
+    # 原子写出：先写同目录临时文件再 os.replace，避免目标文件被占用（MuseScore 打开中）时
+    # 留下半截乐谱；``_strip_pedal_numbers`` 的「读回再写」也合并到同一次写出里。
+    out_path = Path(out_path)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    score.write("musicxml", fp=str(tmp_path))
+    _strip_pedal_numbers(str(tmp_path))
+    os.replace(str(tmp_path), str(out_path))
     return str(out_path)
 
 
@@ -530,42 +542,13 @@ def _detect_tuplets(events, beat_len, subdiv):
     return result
 
 
-# T28: one grid for binary and ternary subdivisions. 24 steps per quarter note
-# covers 8th (12), 16th (6), 32nd (3), dotted values (18, 9) *and* triplets
-# (8 = 1/3) / sextuplets (4) -- the old 2/4/8 grids could only do one family and
-# needed a separate heuristic to detect triplets. Quintuplets (24/5) and
-# septuplets are not on it and keep the explicit tuplet path.
-GRID_STEPS = 24
-
-# Values music21 can write without a tuplet (dotted included) plus the triplet
-# family that lands on the 24-grid. A duration snapped to this set never comes
-# out "inexpressible".
-_NOTATABLE = [4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.375, 0.25, 0.1875,
-              0.125, 0.09375, 0.0625, 0.03125,
-              4.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0, 1.0 / 12.0]
-
-
-def _snap_dur(dur_ql, min_ql):
-    """Nearest notatable duration (never below ``min_ql``)."""
-    dur_ql = max(dur_ql, min_ql)
-    return min(_NOTATABLE, key=lambda v: (abs(v - dur_ql), -v))
-
-
-def _floor_dur(dur_ql, min_ql):
-    """Largest notatable duration <= ``dur_ql`` (used when capping overlaps)."""
-    dur_ql = max(dur_ql, min_ql)
-    ok = [v for v in _NOTATABLE if v <= dur_ql + 1e-9]
-    return max(ok) if ok else min_ql
-
-
-def _quantize(events, bpm, subdiv=GRID_STEPS, tuplet_map=None):
+def _quantize(events, bpm, subdiv=2, tuplet_map=None):
     """Snap (start, end, pitch, vel, perf) to a ``subdiv``-steps-per-quarter grid.
 
-    With the default 24 steps the onset grid already contains triplets, so a
-    triplet no longer needs its own code path; durations are then snapped to a
-    value music21 can notate (the raw grid step 1/24 is *not* notatable). Notes
-    covered by ``tuplet_map`` (quintuplets/septuplets) keep their exact
-    fractional position and length.
+    ``subdiv`` is 2 (eighths), 4 (sixteenths) or 8 (32nds), chosen by
+    :func:`_detect_subdiv`; those binary grids yield directly-notatable durations.
+    Notes covered by ``tuplet_map`` (triplets/quintuplets/septuplets, from
+    :func:`_detect_tuplets`) keep their exact fractional position and length.
     """
     beat_len = 60.0 / bpm
     grid = beat_len / subdiv
@@ -785,21 +768,9 @@ def _split_at_half_bar(events, measure_ql, min_ql):
     return out
 
 
-def _perf_norm(*event_lists):
-    """Median performed/written duration ratio of a piece (pedal-length baseline)."""
-    rs = []
-    for evs in event_lists:
-        for _onset, dur, pitches, tie_mark in evs:
-            if tie_mark is not None or dur <= 0:
-                continue
-            for _p, perf, _v in pitches:
-                rs.append(perf / dur)
-    return float(np.median(rs)) if rs else 1.0
-
-
 def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None,
                     local_keys=None, measure_ql=None, title=None,
-                    staccato=True, slurs=True, perf_norm=1.0,
+                    staccato=True, slurs=True,
                     accents=False, dynamics_on=False, ottava=False, clef_changes=False):
     score = stream.Score()
     # 标题：去掉 music21 默认的 "Music21 Fragment"，用音频文件名（预览图 / MuseScore 里显示）
@@ -811,11 +782,11 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
 
     rh_ps, rh_notes = _make_part_staff(rh, ks, numerator, denominator, bpm,
                                        clef.TrebleClef(), local_keys, measure_ql,
-                                       staccato, perf_norm, accents, dynamics_on, ottava,
+                                       staccato, accents, dynamics_on, ottava,
                                        bass_staff=False, clef_changes=clef_changes)
     lh_ps, lh_notes = _make_part_staff(lh, ks, numerator, denominator, bpm,
                                        clef.BassClef(), local_keys, measure_ql,
-                                       staccato, perf_norm, accents,
+                                       staccato, accents,
                                        False,          # dynamics go on the top staff only
                                        ottava,
                                        bass_staff=True, clef_changes=clef_changes)
@@ -852,7 +823,7 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
 
 
 def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
-                     local_keys=None, measure_ql=None, staccato=True, perf_norm=1.0,
+                     local_keys=None, measure_ql=None, staccato=True,
                      accents=False, dynamics_on=False, ottava=False, bass_staff=False,
                      clef_changes=False):
     """Build a flat PartStaff (notes at global offsets) plus its note objects.

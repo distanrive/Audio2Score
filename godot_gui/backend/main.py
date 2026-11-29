@@ -29,10 +29,9 @@
 ``pipeline.transcribe_to_score`` 一次到底：
   * 需要拿到 **downbeats / beats_per_bar** 缓存起来，供 `renotate` 复用（pipeline 不返回它们，
     重算一次 madmom 要 8 秒）；
-  * ``notation.midi_to_musicxml`` 里 ``beats_per_bar`` 会**覆盖**显式 ``time_sig`` 的分子
-    （见 notation.py 的 "correct octave mis-detections" 那段），而 pipeline 总是把检测到的
-    ``beats_per_bar`` 传进去 —— 于是前端手动选「4/4」会被静默改成检测到的 3/4。这里在
-    「用户显式指定拍号」时传 ``beats_per_bar=None``，手动选择才真正生效。
+  * ``notation.midi_to_musicxml`` 里 ``beats_per_bar`` 只会在 ``time_sig is None`` 时覆盖分子
+    （见 notation.py 的 "correct octave mis-detections" 那段），显式拍号不受影响；但 ``beats_per_bar``
+    同时是逐拍锚定「倍频错误」信任检查的输入，所以显式拍号时也要原样传进去。
   这两点都只能在调用层解决；`audio2score/` 核心包不动。
 
 启动：由 Godot 的 BackendLauncher 按 project.godot 的 [backend] 段自动拉起
@@ -184,10 +183,11 @@ def build_score(midi_path: str, out_xml: str, *, tempo, downbeats, beats_per_bar
     """只跑记谱层：MIDI -> MusicXML。
 
     ``params`` 来自前端：time_sig / key_spec / hand_split / hand_split_method /
-    cluster_window / staccato / slurs。**显式拍号时把 ``beats_per_bar`` 置 None**，
-    否则它会覆盖用户选的分子。
+    cluster_window / staccato / slurs。``beats_per_bar`` 始终原样传入：notation 层
+    只在 ``time_sig is None`` 时才用它覆盖分子（显式拍号不受影响），但它同时是逐拍
+    锚定的「倍频错误」信任检查的输入，显式拍号时也不能省略，否则错拍的 beats 会把
+    整曲压缩/拉伸。
     """
-    explicit_meter = bool(params.get("time_sig"))
     midi_to_musicxml(
         midi_path, out_xml,
         audio=None, sr=16000,                      # tempo 已知，audio 只用于估 tempo
@@ -197,7 +197,7 @@ def build_score(midi_path: str, out_xml: str, *, tempo, downbeats, beats_per_bar
         key_spec=params.get("key_spec"),
         downbeats=downbeats or None,
         beats=beats or None,
-        beats_per_bar=None if explicit_meter else beats_per_bar,
+        beats_per_bar=beats_per_bar,
         hand_split_method=str(params.get("hand_split_method", "dp")),
         cluster_window=float(params.get("cluster_window", 4.0)),
         staccato=bool(params.get("staccato", True)),
@@ -282,12 +282,30 @@ class Session:
         except (TypeError, ValueError):
             hand_split = 60
         method = str(args.get("hand_split_method") or "dp").strip().lower()
+
+        def _bool(v, default: bool) -> bool:
+            if isinstance(v, bool):
+                return v
+            if isinstance(v, str):
+                return v.strip().lower() in ("1", "true", "yes", "on")
+            if isinstance(v, (int, float)):
+                return bool(v)
+            return default
+
         return {
             "time_sig": ts or None,
             "key_spec": key_spec or None,
             "hand_split": hand_split,
             "hand_split_method": method if method in ("dp", "cluster") else "dp",
             "cluster_window": max(0.5, min(cluster_window, 64.0)),
+            # 六个可选记谱标记：前端 Switch 发的是 JSON bool，这里统一规整后再透传，
+            # 否则 build_score 里的 params.get("staccato", True) 会永远回退到默认值。
+            "staccato": _bool(args.get("staccato"), True),
+            "slurs": _bool(args.get("slurs"), True),
+            "accents": _bool(args.get("accents"), False),
+            "dynamics": _bool(args.get("dynamics"), False),
+            "ottava": _bool(args.get("ottava"), False),
+            "clef_changes": _bool(args.get("clef_changes"), False),
         }
 
     # ---- 转谱（音频 → MIDI → 乐谱 → 预览） ----
@@ -342,6 +360,10 @@ class Session:
             # ---- 4. 预览：MuseScore 导出 PNG ----
             await self.progress("渲染预览图…", _P_RENDER)
             pngs = await asyncio.to_thread(self._render_preview, xml_path, png_base)
+        except PermissionError as exc:
+            await self.fail("乐谱文件被占用（可能正被 MuseScore 或其它程序打开），"
+                            "请关闭后重试：%s" % exc)
+            return
         except Exception as exc:                      # noqa: BLE001
             await self.fail(f"{type(exc).__name__}: {exc}")
             return
@@ -413,6 +435,10 @@ class Session:
                     pass
             await self.progress("渲染预览图…", _P_RENDER)
             pngs = await asyncio.to_thread(self._render_preview, xml_path, png_base)
+        except PermissionError as exc:
+            await self.fail("乐谱文件被占用（可能正被 MuseScore 或其它程序打开），"
+                            "请关闭后重试：%s" % exc)
+            return
         except Exception as exc:                      # noqa: BLE001
             await self.fail(f"{type(exc).__name__}: {exc}")
             return
@@ -452,36 +478,48 @@ class Session:
         """用 MuseScore 把 MusicXML 导成 PNG（每页一张），并压到适合预览的尺寸。
 
         ``png_base`` 是页面的基名（``<stem>_preview.png``），MuseScore 实际写的是
-        ``<stem>_preview-1.png``、``-2``…；**先删旧图**，否则上一次页数更多时
-        会残留几张，前端会翻到已经不存在的页。
+        ``<stem>_preview-1.png``、``-2``…。先渲染到 ``<stem>_preview_tmp`` 基名，
+        成功后再删旧图并改名回来；渲染失败/超时则沿用上一次的预览，不把旧图删掉。
         """
         out_dir = os.path.dirname(png_base)
         stem = os.path.splitext(os.path.basename(png_base))[0]
-        for old in glob.glob(os.path.join(out_dir, stem + "*.png")):
-            try:
-                os.remove(old)
-            except OSError:
-                pass
+
+        def existing_pages() -> list:
+            pages = sorted(glob.glob(os.path.join(out_dir, stem + "-*.png")), key=_page_number)
+            if not pages and os.path.isfile(png_base):
+                pages = [png_base]
+            return pages
+
         if not os.path.isfile(MUSESCORE_EXE):
             log(f"[backend] 未找到 MuseScore，跳过预览渲染：{MUSESCORE_EXE}")
-            return []
+            return existing_pages()
+
+        tmp_base = os.path.join(out_dir, stem + "_tmp.png")
+        for stale in glob.glob(os.path.join(out_dir, stem + "_tmp*.png")):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
         try:
             # -r 是导出 DPI：默认 ~1200 会出 9924px 宽的巨图（加载进 Godot 很吃内存），
             # 压到 150 DPI（A4 ≈ 1240px 宽），预览够用且省内存。
             proc = subprocess.run(
-                [MUSESCORE_EXE, "-o", png_base, "-r", "150", musicxml],
+                [MUSESCORE_EXE, "-o", tmp_base, "-r", "150", musicxml],
                 capture_output=True, timeout=180,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except Exception as exc:                      # noqa: BLE001
             log(f"[backend] 预览渲染失败：{type(exc).__name__}: {exc}")
-            return []
+            return existing_pages()
         if proc.returncode != 0:
             detail = (proc.stderr or b"").decode("utf-8", "replace").strip()
             log(f"[backend] MuseScore 返回 {proc.returncode}：{detail[-500:]}")
-        pages = sorted(glob.glob(os.path.join(out_dir, stem + "-*.png")), key=_page_number)
-        if not pages and os.path.isfile(png_base):   # 某些版本单页会直接写基名
-            pages = [png_base]
+        pages = sorted(glob.glob(os.path.join(out_dir, stem + "_tmp-*.png")), key=_page_number)
+        if not pages and os.path.isfile(tmp_base):    # 某些版本单页会直接写基名
+            pages = [tmp_base]
+        if not pages:
+            log(f"[backend] MuseScore 未生成预览图（可能正被已有 MuseScore 实例占用文件）")
+            return existing_pages()
         # 兜底：个别宽谱面（非 A4）可能仍偏大，压到最宽 1600px。
         try:
             from PIL import Image
@@ -493,7 +531,26 @@ class Session:
                     im.save(p)
         except Exception:                             # noqa: BLE001 —— 压图失败不影响，原图仍可用
             pass
-        return pages
+        # 成功拿到新图：删旧图，再把临时图改回正式基名。
+        for old in glob.glob(os.path.join(out_dir, stem + "-*.png")):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        if os.path.isfile(png_base):
+            try:
+                os.remove(png_base)
+            except OSError:
+                pass
+        final: list = []
+        for p in pages:
+            dst = os.path.join(out_dir, os.path.basename(p).replace(stem + "_tmp", stem, 1))
+            try:
+                os.replace(p, dst)
+            except OSError:
+                dst = p
+            final.append(dst)
+        return final
 
     # ---- 命令分发 ----
     async def handle(self, msg: dict) -> None:
