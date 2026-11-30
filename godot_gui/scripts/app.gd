@@ -493,31 +493,38 @@ func _build_actions() -> Control:
 	return vb
 
 
-## 右侧主显示区：结果信息 + 乐谱预览（连续横排，含翻页/缩放/打开）。
+## 右侧主显示区：乐谱预览（连续横排，含翻页/缩放/打开）。
+## 转谱状态原先单独占标题上的一行，现在放进「乐谱预览」标题行的右侧：
+## 这样预览卡片上边缘与左栏「① 选择音频」卡片对齐，头部也不再多一行。
 func _build_stage() -> Control:
 	var vb := VBoxContainer.new()
 	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vb.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	vb.add_theme_constant_override("separation", 8)
 
-	var info_row := HBoxContainer.new()
-	_info_label = Label.new()
-	_info_label.theme_type_variation = "Subtitle"
-	_info_label.text = "尚未转谱"
-	_info_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_info_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	info_row.add_child(_info_label)
-	_dirty_label = Label.new()
-	_dirty_label.theme_type_variation = "StatusWarn"
-	_dirty_label.text = "预览（未保存）"
-	_dirty_label.visible = false
-	info_row.add_child(_dirty_label)
-	vb.add_child(info_row)
-
 	var preview_card := TitledGroup.new()
 	preview_card.title = "乐谱预览"
 	preview_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	preview_card.custom_minimum_size = Vector2(0, ThemePalette.PANEL_MIN_H)
+
+	# 状态文字紧接在标题右边；占满剩余宽度，过长时省略，不把标题行撑宽。
+	_info_label = Label.new()
+	_info_label.theme_type_variation = "Subtitle"
+	_info_label.text = "尚未转谱"
+	_info_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_info_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_info_label.clip_text = true
+	_info_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	preview_card.header.add_child(_info_label)
+
+	# 「预览（未保存）」是状态的一部分，跟着状态文字走，钉在标题行最右。
+	_dirty_label = Label.new()
+	_dirty_label.theme_type_variation = "StatusWarn"
+	_dirty_label.text = "预览（未保存）"
+	_dirty_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_dirty_label.visible = false
+	preview_card.header.add_child(_dirty_label)
+
 	preview_card.content.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	preview_card.content.add_child(_build_preview_toolbar())
 
@@ -679,7 +686,7 @@ func _log(message: String, level := "info", source := "应用") -> void:
 	print("[a2s][%s][%s] %s" % [level, source, message])
 
 
-## 顶部信息行的「一句话状态」：平时是结果摘要，出错/提醒时临时接管（带颜色）。
+## 「乐谱预览」标题行里的一句话状态：平时是结果摘要，出错/提醒时临时接管（带颜色）。
 func _set_info(text: String, level := "idle") -> void:
 	_info_label.text = text
 	var variation := "Subtitle"
@@ -693,7 +700,7 @@ func _set_info(text: String, level := "idle") -> void:
 	_info_label.theme_type_variation = variation
 
 
-## 用户能看懂的「哪里不对」：写在顶部信息行（红色/橙色）+ stdout。
+## 用户能看懂的「哪里不对」：写在预览标题行的状态位（红色/橙色）+ stdout。
 func _show_problem(message: String) -> void:
 	_log(message, "warn")
 	_set_info(message, "warn")
@@ -1567,7 +1574,7 @@ func _on_backend_status(text: String, level: String) -> void:
 			_retry_button.visible = true
 			_log(text, "error", "后端")
 		_:
-			_status_chip.text = "正在连接后端…"
+			_status_chip.text = "正在连接后端"
 			_status_chip.theme_type_variation = "StatusWarn"
 			_retry_button.visible = true
 

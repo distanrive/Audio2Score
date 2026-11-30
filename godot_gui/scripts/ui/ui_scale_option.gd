@@ -33,8 +33,6 @@ func _ready() -> void:
 ## 把当前档位同步到控件上（`select()` 不会反过来触发 item_selected，所以不会打环）。
 func _sync() -> void:
 	var setting := AppShell.get_ui_scale_setting()
-	set_item_text(0, "跟随系统（%.2f×）" % AppShell.detect_system_scale())
-
 	var custom := item_count - 1
 	var index := 0
 	var matched := AppShell.is_following_system()
@@ -44,10 +42,16 @@ func _sync() -> void:
 			matched = true
 			break
 	if not matched and setting > 0.0:
-		set_item_text(custom, "自定义（%.2f×）" % setting)
 		set_item_disabled(custom, false)
 		index = custom
 	select(index)
+
+	# 下拉框放在 320px 宽的左栏底部，条目文字要短（"跟随系统" / "自定义"，倍数放 tooltip）：
+	# 带 "（1.00×）" 时最小宽度 170px，会把「状态 + 重连 + 缩放」这一行撑出左栏。
+	var tip := "界面缩放：本机系统比例 %.2f×" % AppShell.detect_system_scale()
+	if not matched and setting > 0.0:
+		tip += "；当前自定义 %.2f×" % setting
+	tooltip_text = tip + "。选具体档位会记到 user://config.cfg。"
 
 
 func _on_item_selected(index: int) -> void:
