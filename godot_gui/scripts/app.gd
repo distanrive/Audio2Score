@@ -159,38 +159,15 @@ func _build_ui() -> void:
 	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(margin)
 
-	var root := VBoxContainer.new()
-	root.add_theme_constant_override("separation", 10)
-	root.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	root.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	margin.add_child(root)
-
-	root.add_child(_build_header())
-
+	# 不再保留窗口内的标题行（窗口标题栏里已经有 "Audio2Score — 音频转钢琴谱"）。
+	# body 直接作为页边距的第一个子节点，左右两栏都从同一个上边距开始。
 	var body := HBoxContainer.new()
 	body.add_theme_constant_override("separation", 12)
+	body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	root.add_child(body)
+	margin.add_child(body)
 	body.add_child(_build_left_column())
 	body.add_child(_build_stage())
-
-
-## 顶部只留标题。连接状态与界面缩放按产品要求挪到左下角（见 _build_bottom_bar）。
-func _build_header() -> Control:
-	var header := HBoxContainer.new()
-	header.add_theme_constant_override("separation", 10)
-
-	var title := Label.new()
-	title.text = "Audio2Score"
-	title.theme_type_variation = "PageTitle"
-	header.add_child(title)
-
-	var sub := Label.new()
-	sub.text = "音频 → 钢琴双谱表乐谱（MIDI / MusicXML）"
-	sub.theme_type_variation = "Caption"
-	sub.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
-	header.add_child(sub)
-	return header
 
 
 ## 左栏：可滚动的参数区 + **固定在最底部**的连接状态 / 界面缩放。
