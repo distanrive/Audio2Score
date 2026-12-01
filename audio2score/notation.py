@@ -857,26 +857,47 @@ def _split_at_half_bar(events, measure_ql, min_ql):
     return out
 
 
-def _rebeam_eighths_44(part):
-    """Re-beam 8th notes in 4/4 into half-bar groups (4+4).
+# MuseScore's default 8th-note beam groups where music21's default differs (decoded
+# from MuseScore's ``libmscore/groups.cpp`` ``Groups::beamMode``). Each value is the
+# number of 8th notes per group, left to right across one bar. 16ths/32nds and all
+# other meters already match music21's default, so they are left alone.
+_BEAM_GROUPS_8TH = {
+    (4, 4): (4, 4),      # 4/4: half-bar (4+4), not per-beat (2+2+2+2)
+    (5, 4): (6, 4),      # 5/4: 3+2 beats (MuseScore), music21 does 2+3
+    (5, 8): (3, 2),      # 5/8: 3+2 (MuseScore), music21 does 2+3
+    (7, 8): (3, 2, 2),   # 7/8: 3+2+2 (MuseScore), music21 does 2+2+3
+}
 
-    music21's default beaming groups 8ths per beat (2+2+2+2); common engraving
-    (and MuseScore's "reset beams") groups them per half-bar (4+4), which keeps
-    the middle of the bar visible. 16ths/32nds keep music21's default (per beat),
-    which already matches. Only contiguous 8ths within one half-bar are joined --
-    rests and longer/shorter notes still break the beam.
+
+def _rebeam_eighths(part):
+    """Re-beam 8th notes to match MuseScore's default groups for their meter.
+
+    music21's ``makeBeams`` groups 8ths per beat in most meters; MuseScore's
+    "reset beams" groups them by the metre (e.g. 4/4 -> half-bar 4+4, 6/8 -> 3+3,
+    5/8 -> 3+2). The table :data:`_BEAM_GROUPS_8TH` covers the meters where the
+    two differ; everywhere else music21 already matches, so nothing changes.
+    Only contiguous 8ths within one group are joined -- rests and longer/shorter
+    notes still break the beam.
     """
     for m in part.getElementsByClass(stream.Measure):
         ts = m.timeSignature or m.getContextByClass(meter.TimeSignature)
-        if ts is None or (ts.numerator, ts.denominator) != (4, 4):
+        groups = _BEAM_GROUPS_8TH.get((ts.numerator, ts.denominator)) if ts else None
+        if not groups:
             continue
-        half_ql = 2.0                      # half a 4/4 bar
+        # cumulative group boundaries in quarter lengths (each group is N 8ths)
+        bounds = [0.0]
+        for g in groups:
+            bounds.append(bounds[-1] + g * 0.5)
         buckets = {}
         for el in m.notes:
             # only notes makeBeams actually beamed (skips tied/otherwise-unbeamed
             # notes, which must not be re-grouped and have no beam to set)
-            if getattr(el, 'quarterLength', None) == 0.5 and el.beams.beamsList:
-                buckets.setdefault(int(el.offset // half_ql), []).append(el)
+            if getattr(el, 'quarterLength', None) != 0.5 or not el.beams.beamsList:
+                continue
+            gi = next((k for k in range(len(groups))
+                       if bounds[k] <= el.offset < bounds[k + 1]), None)
+            if gi is not None:
+                buckets.setdefault(gi, []).append(el)
         for els in buckets.values():
             els.sort(key=lambda e: e.offset)
             run = []
@@ -953,13 +974,13 @@ def _assemble_score(rh, lh, ks, numerator, denominator, bpm, pedal_segments=None
         m.makeRests(fillGaps=True, timeRangeFromBarDuration=True,
                     hideRests=False, inPlace=True)
 
-    # Beams: music21's default groups 8ths per beat (2+2+2+2 in 4/4); common
-    # engraving (MuseScore "reset beams") groups them per half-bar (4+4). Do the
-    # default beaming first (correct for 16ths/32nds), then re-beam the 8ths.
+    # Beams: music21's default groups 8ths per beat (2+2+2+2 in 4/4); MuseScore's
+    # "reset beams" groups them by the metre (4/4 -> 4+4, 6/8 -> 3+3, 5/8 -> 3+2).
+    # Do the default beaming first (correct for 16ths/32nds), then re-beam the 8ths.
     rh_ps.makeBeams(inPlace=True)
     lh_ps.makeBeams(inPlace=True)
-    _rebeam_eighths_44(rh_ps)
-    _rebeam_eighths_44(lh_ps)
+    _rebeam_eighths(rh_ps)
+    _rebeam_eighths(lh_ps)
 
     score.append(rh_ps)
     score.append(lh_ps)
@@ -985,6 +1006,17 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
     ps.partName = "Piano"
     ps.insert(0, instrument.Piano())
 
+    # Unified clef plan (measure-level): a passage that sits in another clef's
+    # range -- or far above/below the staff -- is re-clefed at *barline* boundaries
+    # only, never mid-measure. ``octave_clef`` widens the ladder to 8va/8vb/15ma/15mb.
+    clef_plan = []
+    if clef_changes and events and measure_ql:
+        clef_plan = _clef_plan(events, measure_ql, bass_staff, allow_octave=octave_clef)
+        if clef_plan and clef_plan[0][0] == 0:
+            # the first measure already needs another clef: fold it into the
+            # initial clef (a second clef at offset 0 would collide and be dropped).
+            clef_obj = _octave_clef(*clef_plan[0][1])
+
     # anchors at offset 0 (before any note)
     ps.insert(0, tempo_mark.MetronomeMark(number=int(round(bpm))))
     ps.insert(0, clef_obj)
@@ -1003,16 +1035,6 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
         measure_vel = {mi: float(np.percentile(v, 85)) for mi, v in buckets.items()
                        if len(v) >= 4}
 
-    # 8va/8vb/15ma/15mb octave-clef segments: a sustained passage far above the
-    # treble staff (or far below the bass staff) is written closer to the staff
-    # and marked with an octave-transposing clef. Requires clef_changes to be on
-    # (it is a sub-option).
-    octave_segs = []
-    oct_old = None
-    oct_sign = "F" if bass_staff else "G"
-    if octave_clef and clef_changes and events:
-        octave_segs, oct_old = _octave_clef_segments(events, bass_staff)
-
     notes = []
     onsets = [e[0] for e in events]
     for i, (onset, dur, pitches, tie_mark) in enumerate(events):
@@ -1024,7 +1046,8 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
         perfs = [d for _p, d, _v in pitches]
         vels = [v for _p, _d, v in pitches]
         gap_ql = (onsets[i + 1] - onset) if i + 1 < len(onsets) else None
-        n = _make_note(int_pitches, dur, spell_ks, tie_mark, perfs, staccato, gap_ql)
+        n = _make_note(int_pitches, dur, spell_ks, tie_mark, perfs, staccato, gap_ql,
+                       global_ks=ks)
         if roll_sigs and isinstance(n, chord.Chord) and len(n.notes) >= 2:
             onset_sec = onset * (60.0 / bpm)
             # ``roll_sigs`` stores the original pitch set from ``_detect_rolls``,
@@ -1047,57 +1070,125 @@ def _make_part_staff(events, ks, numerator, denominator, bpm, clef_obj,
     if ottava and notes:
         _add_ottava(ps, events, notes, bass_staff)
     if clef_changes and notes:
-        _add_clef_changes(ps, events, notes, bass_staff)
-    if octave_segs:
-        for seg_start, seg_end, oct_change in octave_segs:
-            if seg_start <= 1e-9:
-                # segment starts at the very beginning: fold the octave change
-                # into the initial clef. Inserting a second clef at offset 0
-                # would collide with it and music21 would silently drop the
-                # octave clef, leaving the passage unmarked.
-                clef_obj.octaveChange = oct_change
-            else:
-                ps.insert(seg_start, _octave_clef(oct_sign, oct_change))
-            ps.insert(seg_end, oct_old())
+        for mi, spec in clef_plan:
+            if mi > 0:
+                ps.insert(mi * measure_ql, _octave_clef(*spec))
     return ps, notes
 
 
-def _add_clef_changes(ps, events, notes, bass_staff, min_notes=4, min_span=2.0):
-    """Switch clef for a sustained passage that sits in the other staff's range.
+# Clef ladder: each rung is (sign, octave_change), sorted lowest -> highest
+# sounding range. ``sign`` is "F" (bass) or "G" (treble); ``octave_change`` is
+# +1 = 8va, -1 = 8vb, +2 = 15ma, -2 = 15mb.
+_CLEF_SPECS = (
+    ("F", -2), ("F", -1), ("F", 0),
+    ("G", 0), ("G", 1), ("G", 2),
+)
 
-    A bass staff that climbs above A3, or a treble staff that drops below E3, is
-    much easier to read with the other clef. The run must last at least two beats
-    and four notes, and the original clef is restored afterwards.
-    """
-    from music21 import clef as m21clef
 
-    if bass_staff:
-        hit = lambda e: min(p for p, _perf, _v in e[2]) >= 57      # A3
-        new_clef, old_clef = m21clef.TrebleClef, m21clef.BassClef
+def _clef_comfort(sign, octave_change):
+    """Sounding pitch range [lo, hi] written with at most 3 ledger lines."""
+    if sign == "F":
+        lo, hi = 33, 67          # A1 .. G4 (bass staff, 3 ledger lines each way)
     else:
-        hit = lambda e: max(p for p, _perf, _v in e[2]) <= 52      # E3
-        new_clef, old_clef = m21clef.BassClef, m21clef.TrebleClef
+        lo, hi = 53, 88          # F3 .. E6 (treble staff, 3 ledger lines each way)
+    return lo + 12 * octave_change, hi + 12 * octave_change
 
-    run = []
-    segs = []
-    for ev, (_onset, _nobj) in zip(events, notes):
-        if hit(ev):
-            run.append(ev)
-        else:
-            if len(run) >= min_notes:
-                segs.append(run)
-            run = []
-    if len(run) >= min_notes:
-        segs.append(run)
 
-    for seg in segs:
-        start, end = seg[0][0], seg[-1][0] + seg[-1][1]
-        if end - start < min_span:
+def _pick_clef(lo, hi, current, allow_octave):
+    """Choose ``(sign, octave_change)`` for a measure whose sounding range is
+    ``[lo, hi]``, given the current ``(sign, octave_change)``.
+
+    The whole ladder is scored (fewest ledger-line overflow, then mildest octave
+    shift), so a bass passage on a treble staff (or a treble passage on a bass
+    staff) falls back to the *other* clef with an octave shift as needed. The
+    result is then accepted through hysteresis: a change is only kept when it
+    reduces the ledger-line overflow by at least 2 semitones, or when the two
+    candidates are both near-covered and the new one is a lighter octave. This
+    keeps the clef from flapping on a threshold boundary without making an 8va
+    "stick" after the line has come back down.
+    """
+    specs = _CLEF_SPECS if allow_octave else (("F", 0), ("G", 0))
+
+    def overflow(c):
+        clo, chi = _clef_comfort(*c)
+        return max(0.0, clo - lo) + max(0.0, hi - chi)
+
+    ideal = min(specs, key=lambda c: (overflow(c), abs(c[1])))
+    if ideal == current:
+        return current
+
+    cur_ov = overflow(current)
+    ideal_ov = overflow(ideal)
+    if cur_ov - ideal_ov >= 2.0:
+        return ideal                    # ledger lines clearly reduced
+    if cur_ov <= 1.0 and ideal_ov <= 1.0 and abs(ideal[1]) < abs(current[1]):
+        return ideal                    # both near-covered; drop the octave shift
+    return current                      # hysteresis: keep the current clef
+
+
+def _clef_plan(events, measure_ql, bass_staff, allow_octave, min_measures=4):
+    """Measure-level clef changes: ``[(measure_index, (sign, octave_change)), ...]``.
+
+    Each entry changes the clef at the *start* of that measure, so clefs only ever
+    move at barline boundaries, never mid-measure; measure 0's change is folded
+    into the initial clef by the caller. ``events`` are
+    ``(onset_ql, dur_ql, [(pitch, perf, vel), ...], tie_mark)``.
+
+    ``min_measures`` is a hard minimum hold: a candidate change is only *accepted*
+    when the new clef would then last at least ``min_measures`` measures. A shorter
+    excursion is treated as noise and folded back into the previous clef, so a line
+    that dips or climbs for one or two bars does not trigger a brief clef swap.
+    """
+    current = ("F", 0) if bass_staff else ("G", 0)
+    ranges = {}
+    for onset, _dur, pitches, _tie in events:
+        mi = int(onset // measure_ql)
+        ps = [p for p, _perf, _vel in pitches]
+        if not ps:
             continue
-        # 每次插入都要新建对象：music21 不允许同一个 clef 对象出现在一个 Stream 里两次
-        #（多段换谱号时复用同一对象会抛 "already found in this Stream"）。
-        ps.insert(start, new_clef())
-        ps.insert(end, old_clef())
+        lo, hi = min(ps), max(ps)
+        if mi in ranges:
+            lo = min(lo, ranges[mi][0])
+            hi = max(hi, ranges[mi][1])
+        ranges[mi] = (lo, hi)
+
+    mis = sorted(ranges)
+    # 1) candidate clef per measure, in order (carries _pick_clef's hysteresis)
+    cand = {}
+    cur = current
+    for mi in mis:
+        cand[mi] = _pick_clef(ranges[mi][0], ranges[mi][1], cur, allow_octave)
+        cur = cand[mi]
+
+    # 2) group consecutive measures with the same candidate into segments
+    segs = []
+    for mi in mis:
+        c = cand[mi]
+        if segs and segs[-1][2] == c:
+            segs[-1] = (segs[-1][0], mi, c)
+        else:
+            segs.append((mi, mi, c))
+
+    # 3) accept a segment only if it spans >= min_measures; a shorter segment folds
+    #    back into the previous accepted clef (its candidate change is discarded).
+    final = {}
+    prev = current
+    for k, (s, e, c) in enumerate(segs):
+        nxt = segs[k + 1][0] if k + 1 < len(segs) else mis[-1] + 1
+        held = nxt - s                 # measures until the next candidate change
+        use = c if held >= min_measures else prev
+        for mi in range(s, e + 1):
+            final[mi] = use
+        if held >= min_measures:
+            prev = c
+
+    plan = []
+    cur = current
+    for mi in mis:
+        if final[mi] != cur:
+            plan.append((mi, final[mi]))
+            cur = final[mi]
+    return plan
 
 
 def _octave_clef(sign, octave_change):
@@ -1125,63 +1216,6 @@ def _octave_clef(sign, octave_change):
         c = m21clef.BassClef()
     c.octaveChange = octave_change
     return c
-
-
-def _octave_clef_segments(events, bass_staff, min_notes=4, min_span=2.0):
-    """Find sustained passages far above/below the staff for an octave clef.
-
-    Returns ``(segments, old_clef_cls)`` where ``segments`` is a list of
-    ``(start_ql, end_ql, octave_change)`` and ``old_clef_cls`` is the plain clef
-    class to restore after each segment. The caller inserts a clef carrying
-    ``octave_change`` (see :func:`_octave_clef`) at ``start_ql`` and
-    ``old_clef_cls()`` at ``end_ql``. Note pitches are left untouched: the octave
-    clef itself expresses the written/sounding octave relationship.
-
-    Both octave amounts are recognised, chosen from how far out the passage
-    actually reaches:
-      * 8va / 8vb   (octave_change = +1 / -1): one octave past the staff.
-      * 15ma / 15mb (octave_change = +2 / -2): two octaves past the staff --
-        a treble line that reaches C7+, or a bass line that reaches C1.
-    """
-    from music21 import clef as m21clef
-
-    if bass_staff:
-        hit = lambda e: max(p for p, _perf, _v in e[2]) <= 36      # C2: whole chord at/below C2
-        old_clef = m21clef.BassClef
-    else:
-        hit = lambda e: min(p for p, _perf, _v in e[2]) >= 84      # C6: whole chord at/above C6
-        old_clef = m21clef.TrebleClef
-
-    run, segs = [], []
-    for ev in events:
-        if hit(ev):
-            run.append(ev)
-        else:
-            if len(run) >= min_notes:
-                segs.append(run)
-            run = []
-    if len(run) >= min_notes:
-        segs.append(run)
-
-    out = []
-    for seg in segs:
-        start, end = seg[0][0], seg[-1][0] + seg[-1][1]
-        if end - start < min_span:
-            continue
-        if bass_staff:
-            low = min(p for e in seg for p, _perf, _v in e[2])
-            if low <= 24:            # C1 or lower: 15mb
-                octave_change = -2
-            else:                    # 8vb
-                octave_change = -1
-        else:
-            high = max(p for e in seg for p, _perf, _v in e[2])
-            if high >= 96:           # C7 or higher: 15ma
-                octave_change = +2
-            else:                    # 8va
-                octave_change = +1
-        out.append((start, end, octave_change))
-    return out, old_clef
 
 
 def _add_accent(n):
@@ -1370,14 +1404,19 @@ _SHARP_ORDER = [3, 0, 4, 1, 5, 2, 6]      # F C G D A E B (letter indices)
 _FLAT_ORDER = [6, 2, 5, 1, 4, 0, 3]       # B E A D G C F
 
 
-def _spell_note(midi, ks):
+def _spell_note(midi, ks, global_ks=0):
     """Return a spelled note name (e.g. 'A#4') matching key signature ``ks``.
 
-    ``ks`` is the sharps count (negative = flats). Returns None if no better
-    spelling is found (caller falls back to the MIDI default).
+    ``ks`` is the sharps count of the (local) key (negative = flats); ``global_ks``
+    is the piece's global key, used only to resolve the sharp/flat direction of a
+    *neutral* local key. Spelling follows the same 'minimum printed accidentals on
+    the line of fifths' principle as MuseScore's (Cambouropoulos) and Meredith's
+    PS13 algorithms: a diatonic note prints no accidental; a chromatic note is
+    spelled to print the mildest accidental (natural over sharp/flat, single over
+    double, and an accidental agreeing with the key's direction over one against
+    it). Returns None only if no candidate exists (cannot happen for +-2).
     """
     pc = midi % 12
-    octave = midi // 12 - 1
     alters = [0] * 7
     if ks > 0:
         for i in range(min(ks, 7)):
@@ -1385,28 +1424,54 @@ def _spell_note(midi, ks):
     elif ks < 0:
         for i in range(min(-ks, 7)):
             alters[_FLAT_ORDER[i]] = -1
-    # diatonic spelling
+
+    best, best_cost = None, 1e9
+    ksd = 1 if ks > 0 else (-1 if ks < 0 else 0)
+    if ksd == 0:
+        # A neutral local key (C major vs A minor, say) carries no sharp/flat
+        # direction; fall back to the piece's global tonality so a passage in a
+        # flat piece is not re-spelled in sharps (and vice versa). A neutral
+        # *global* key then defaults to sharps (the minor leading-tone direction).
+        ksd = 1 if global_ks > 0 else (-1 if global_ks < 0 else 0)
     for li in range(7):
-        if (_NATURAL_PC[li] + alters[li]) % 12 == pc:
-            acc = "#" if alters[li] == 1 else "b" if alters[li] == -1 else ""
-            return f"{_LETTERS[li]}{acc}{octave}"
-    # chromatic: prefer a natural sign (lowering a sharped note / raising a
-    # flatted note) over adding a sharp/flat, which reads more naturally
-    if ks > 0:
-        for li in range(7):
-            if alters[li] == 1 and _NATURAL_PC[li] == pc:
-                return f"{_LETTERS[li]}{octave}"           # e.g. F-natural in D
-        for li in range(7):
-            if alters[li] == 0 and (_NATURAL_PC[li] + 1) % 12 == pc:
-                return f"{_LETTERS[li]}#{octave}"          # e.g. A# in D
-    else:
-        for li in range(7):
-            if alters[li] == -1 and _NATURAL_PC[li] == pc:
-                return f"{_LETTERS[li]}{octave}"           # e.g. B-natural in F
-        for li in range(7):
-            if alters[li] == 0 and (_NATURAL_PC[li] - 1) % 12 == pc:
-                return f"{_LETTERS[li]}b{octave}"          # e.g. Db in F
-    return None
+        for a in (-2, -1, 0, 1, 2):
+            if (_NATURAL_PC[li] + a) % 12 != pc:
+                continue
+            cost = _spell_cost(a, alters[li], ksd)
+            if cost < best_cost:
+                best_cost = cost
+                best = (li, a)
+    if best is None:
+        return None
+    li, a = best
+    # octave from the spelled letter (not ``midi // 12 - 1``): an enharmonic like
+    # B# (= C) or Cb (= B) crosses the C-based octave boundary.
+    octave = (midi - _NATURAL_PC[li] - a) // 12 - 1
+    acc = "#" * a if a > 0 else "b" * (-a) if a < 0 else ""
+    return f"{_LETTERS[li]}{acc}{octave}"
+
+
+def _spell_cost(acc, key_acc, ksd):
+    """Cost of a spelling whose letter carries accidental ``acc``.
+
+    ``key_acc`` is the letter's accidental in the key signature; ``ksd`` is the
+    key's overall direction (+1 sharps, -1 flats, 0 neutral). ``acc``/``key_acc``
+    are in {-2,-1,0,1,2} (bb,b,natural,#,##). Lower is better.
+
+    Diatonic (``acc == key_acc``) prints nothing; a natural sign is mildest; a
+    single accidental that agrees with the key's direction beats one against it
+    (a flat in a flat key over a sharp, and vice versa); a double accidental is
+    the worst.
+    """
+    if acc == key_acc:
+        return 0
+    if acc == 0:
+        return 1                        # natural sign (cancels the key accidental)
+    if acc == 1:
+        return 2 if ksd >= 0 else 3     # sharp: prefer in sharp/neutral keys
+    if acc == -1:
+        return 2 if ksd <= 0 else 3     # flat: prefer in flat/neutral keys
+    return 4                            # double sharp/flat
 
 
 def _local_key_at(onset, ks, local_keys, measure_ql):
@@ -1434,17 +1499,17 @@ def _local_key_at(onset, ks, local_keys, measure_ql):
 
 
 def _make_note(pitches, qlen, ks=0, tie_mark=None, perfs=None, staccato=False,
-               gap_ql=None):
+               gap_ql=None, global_ks=0):
     pitches = [int(p) for p in pitches]
     if len(pitches) == 1:
-        name = _spell_note(pitches[0], ks)
+        name = _spell_note(pitches[0], ks, global_ks)
         n = note.Note(name) if name else note.Note(midi=pitches[0])
         if tie_mark:
             n.tie = tie.Tie(tie_mark)
     else:
         c = chord.Chord()
         for p in sorted(pitches):
-            name = _spell_note(p, ks)
+            name = _spell_note(p, ks, global_ks)
             c.add(note.Note(name) if name else note.Note(midi=p))
         n = c
         if tie_mark:
