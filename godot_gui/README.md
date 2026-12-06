@@ -27,6 +27,9 @@ ByteDance AMT（音频→MIDI）+ music21（记谱），再用 MuseScore 把 Mus
 1. **① 选择音频**：把 wav / mp3 / flac / m4a / ogg 拖进窗口（拖到哪都行），或点
    「选择文件…」。输出固定写在音频同目录。
 2. **② 转谱参数**：
+   - 八音盒模式：开启后走独立的八音盒编配流程，本卡其它参数（拍号/调号/左右手/记谱标记…）
+     全部停用且不参与生成；关掉后原值恢复。后端实现契约见
+     [`backend/MUSIC_BOX_INTERFACE.md`](backend/MUSIC_BOX_INTERFACE.md)。
    - 拍号：默认「自动」（由节拍检测决定）；选具体拍号会**强制覆盖**自动结果。
    - 调号：留空自动估计；也可填升降号个数（`2` / `-3`）或调名（`D` / `bm`）。
    - 左右手：`dp`（时变音域，默认）/ `cluster`（局部聚类）。
@@ -62,8 +65,8 @@ ByteDance AMT（音频→MIDI）+ music21（记谱），再用 MuseScore 把 Mus
 
 | cmd | args | 说明 |
 |---|---|---|
-| `transcribe` | `audio`, `time_sig?`, `key_spec?`, `hand_split`, `hand_split_method`, `cluster_window` | 音频 → MIDI → 节拍 → 乐谱 → 预览图 |
-| `renotate` | `midi`, `audio?`, `save`, 以及上面那些记谱参数 | **不重跑 AMT**，只重跑记谱层；`save=false` 写 `.preview.musicxml`，`save=true` 覆盖最终乐谱 |
+| `transcribe` | `audio`, `time_sig?`, `key_spec?`, `hand_split`, `hand_split_method`, `cluster_window`, `music_box?` | 音频 → MIDI → 节拍 → 乐谱 → 预览图 |
+| `renotate` | `midi`, `audio?`, `save`, `music_box?`, 以及上面那些记谱参数 | **不重跑 AMT**，只重跑记谱层；`save=false` 写 `.preview.musicxml`，`save=true` 覆盖最终乐谱 |
 | `open_musescore` | `musicxml` | 用 MuseScore 4 打开这份谱 |
 
 后端 → 前端：

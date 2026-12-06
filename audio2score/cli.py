@@ -48,6 +48,9 @@ def main(argv=None):
     p.add_argument("--octave-clef", action="store_true",
                    help="write 8va/8vb/15ma/15mb octave clefs for far-out passages "
                         "(only takes effect with --clef-changes)")
+    p.add_argument("--music-box", action="store_true",
+                   help="music-box mode: partial-tracking AMT -> MIDI only (GM 10 "
+                        "Music Box), for import into FairyMusicBox. Ignore for piano.")
     args = p.parse_args(argv)
 
     inp = Path(args.input)
@@ -64,6 +67,7 @@ def main(argv=None):
             arpeggio=not args.no_arpeggio,
             accents=args.accents, dynamics=args.dynamics, ottava=args.ottava,
             clef_changes=args.clef_changes, octave_clef=args.octave_clef,
+            music_box=args.music_box,
         )
     except FileNotFoundError as e:
         print(e)
@@ -71,6 +75,9 @@ def main(argv=None):
     for kind, path in res.items():
         if kind == "tempo":
             print(f"[tempo] {path:.1f} bpm")
+        elif kind == "time_sig":
+            num, den = path
+            print(f"[time_sig] {num}/{den} (also written to <stem>_timesig.txt)")
         else:
             print(f"[{kind}] {path}")
     return 0

@@ -152,13 +152,14 @@ def score_key(midi_path: str) -> str:
     return os.path.normcase(os.path.abspath(midi_path))
 
 
-def run_amt(audio: str, out_dir: str) -> dict:
+def run_amt(audio: str, out_dir: str, music_box: bool = False) -> dict:
     """只跑 AMT（音频 → MIDI），不跑记谱层。返回 {"midi","tempo"}。
 
     ``midi_only=True`` 时 pipeline 只做 AMT，不做节拍检测与记谱 —— 那两步由本模块
     按阶段调用，好让前端看到「识别音符 → 检测节拍 → 生成乐谱 → 渲染预览」的分步进度。
+    ``music_box=True`` 走 musicbox 谱峰跟踪 AMT（无需钢琴权重），否则走 ByteDance。
     """
-    return transcribe_to_score(audio, out_dir, midi_only=True)
+    return transcribe_to_score(audio, out_dir, midi_only=True, music_box=music_box)
 
 
 def detect_beats(audio: str, tempo_prior: float | None) -> tuple:
@@ -310,6 +311,7 @@ class Session:
             "ottava": _bool(args.get("ottava"), False),
             "clef_changes": _bool(args.get("clef_changes"), False),
             "octave_clef": _bool(args.get("octave_clef"), False),
+            "music_box": _bool(args.get("music_box"), False),
         }
 
     # ---- 转谱（音频 → MIDI → 乐谱 → 预览） ----
@@ -332,12 +334,31 @@ class Session:
         midi_path = os.path.join(out_dir, stem + ".mid")
         pngs: list = []
         try:
-            # ---- 1. AMT：音频 → MIDI（20~30 秒，首次含模型加载） ----
-            await self.progress("加载模型并识别音符（首次较慢）…", _P_AMT)
-            amt = await asyncio.to_thread(run_amt, audio, out_dir)
+            # ---- 1. AMT：音频 → MIDI（钢琴 ByteDance 首次含模型加载；八音盒走谱峰跟踪） ----
+            if params["music_box"]:
+                await self.progress("识别音符（谱峰跟踪）…", _P_AMT)
+            else:
+                await self.progress("加载模型并识别音符（首次较慢）…", _P_AMT)
+            amt = await asyncio.to_thread(run_amt, audio, out_dir, params["music_box"])
             midi_path = str(amt.get("midi") or midi_path)
             tempo = amt.get("tempo")
             await self.log_msg("音符识别完成（AMT 初估 tempo %.1f）" % float(tempo or 0.0))
+
+            # ---- 八音盒模式：MIDI 即最终产物，跳过节拍 / 记谱 / 预览 ----
+            if params["music_box"]:
+                elapsed = time.perf_counter() - started
+                await self.progress("完成", _P_DONE)
+                await self.log_msg("八音盒 MIDI 已生成（%.1f 秒）" % elapsed, "ok")
+                await self.send({
+                    "type": "a2s_done",
+                    "tempo": tempo,
+                    "midi": midi_path,
+                    "musicxml": None,
+                    "pngs": [],
+                    "elapsed": round(elapsed, 1),
+                    "meta": {},
+                })
+                return
 
             # ---- 2. 节拍 / 下拍（madmom，约 8 秒；42 秒的曲子） ----
             await self.progress("检测节拍与下拍…", _P_BEATS)
@@ -393,6 +414,20 @@ class Session:
             return
         save = bool(args.get("save", False))
         params = self.parse_params(args)
+
+        # 八音盒模式没有记谱层：重新记谱无意义，直接回传 MIDI（不渲染预览）。
+        if params["music_box"]:
+            await self.send({
+                "type": "a2s_notation_done",
+                "tempo": None,
+                "musicxml": None,
+                "pngs": [],
+                "elapsed": 0.0,
+                "saved": save,
+                "meta": {},
+            })
+            return
+
         key = score_key(midi_path)
         out_dir = os.path.dirname(midi_path)
         stem = os.path.splitext(os.path.basename(midi_path))[0]

@@ -76,9 +76,12 @@ python -m audio2score input.wav -o out_dir --no-staccato --no-slurs --no-arpeggi
 
 # 打开其它可选标记（重音 / 力度 / 8va / 谱号变化）
 python -m audio2score input.wav -o out_dir --accents --dynamics --ottava --clef-changes
+
+# 八音盒模式（谱峰跟踪 AMT → 只出 MIDI，见下方「八音盒模式」）
+python -m audio2score musicbox.wav -o out_dir --music-box
 ```
 
-输出会与音频放在同一目录：`<音频名>.mid` 和 `<音频名>.musicxml`。
+输出会与音频放在同一目录：`<音频名>.mid` 和 `<音频名>.musicxml`（八音盒模式只出 `.mid`）。
 
 ---
 
@@ -98,7 +101,34 @@ python -m audio2score input.wav -o out_dir --accents --dynamics --ottava --clef-
 | `--no-staccato` / `--no-slurs` / `--no-arpeggio` | 关掉跳音点 / 圆滑线 / 琶音 |
 | `--accents` / `--dynamics` / `--ottava` / `--clef-changes` | 打开重音 / 力度 / 8va / 谱号变化 |
 | `--octave-clef` | 八度谱号（8va/8vb/15ma/15mb，需配合 `--clef-changes`） |
+| `--music-box` | 八音盒模式：谱峰跟踪 AMT → 只出 MIDI（GM 10），导入 FairyMusicBox（见下方「八音盒模式」） |
 | `--cpu` | 强制 CPU 推理（默认有 CUDA 就用 GPU） |
+
+---
+
+## 🎵 八音盒模式
+
+`--music-box` 是为**八音盒 / 钟琴 / 钢片琴（celesta / glockenspiel）这类纯音复音乐器**准备的专用转录通道，**不适用于钢琴**。它**只输出 MIDI**（不生成 MusicXML、不做 MuseScore 预览），因为八音盒的最终产物是 MIDI——导入 **FairyMusicBox** 这类八音盒编曲软件里预览、打孔、精修。
+
+原理：八音盒的梳齿是近乎**正弦的纯音**（几乎没有谐波串），而钢琴 AMT 假设「基频 + 一串谐波」，对纯音不匹配——所以「滤波后再喂钢琴模型」效果很差。八音盒模式改用**谱峰跟踪（partial tracking）**：每个纯音在频谱上是一个孤立峰，复音就是几个峰，直接「找谱峰 → 跟踪 onset/offset → 量化」即得音符，无需谐波模板。
+
+针对八音盒的特有后处理：
+
+- **去共振假峰**：一个音敲响会引发邻近梳齿共振，产生低幅度、短时值的假峰，用幅度阈值 + 最短时值（约 60 ms）过滤；
+- **去长衰减尾音**：峰的消失 ≠ 音符结束，offset 用能量阈值判定，尾音不会被记成超长时值；
+- **音高漂移**：高音梳齿普遍偏 sharp，量化时按 ±50 cents 容差（每个音取频率中位数再取整），不硬按 12-EDO 严格量化；
+- **量化 + 适配机芯（白名单）**：30 音机芯是**离散白名单**，不是连续音域——`C3,D3,G3,A3,B3,C4,D4`，中间一段 **E4–C6 完整半音阶**（含全部黑键，标准 C 记名、黑键记升号），再加 `D6,E6`，共 30 音；音域外（低于 C3、高于 E6）和机芯上没有的音（如 C#3、F6）都是删除对象。所以：① **删除**不在白名单里的音（一律删，不做吸附/折回）；② 把起止时刻**量化到 16 分音符网格**（否则原始帧级时间戳会让软件误判拍号）；③ 合并过近的同音连击。音高**不做移调**，按转录原样保留。MIDI 的 **key signature 写成 C 大调（0 升降号）**（机芯按 C 调标注，黑键记升号）。
+
+用法：
+
+```bash
+# 30 音机芯（C3~E6，中段 E4~C6 半音阶）—— 默认：量化 + 删白名单外音 + 合并连音，只出 MIDI
+python -m audio2score musicbox.wav -o out_dir --music-box
+```
+
+输出 `<音频名>.mid`（GM 音色 10 = Music Box，单轨，量化网格，key signature = C 大调）+ **`<音频名>_timesig.txt`**（写有自动检测出的拍号和速度，供你在 FairyMusicBox 里手动填写）。**不生成 `.musicxml`**。
+
+> 注意：`--music-box` 会忽略 `--hand-split`、`--key`、`--time-sig` 及各种钢琴记谱标记；它也不需要下载钢琴模型权重（不加载 ByteDance 模型）。
 
 ---
 
@@ -184,6 +214,7 @@ res = transcribe_to_score("input.wav", "output_dir")
 audio2score/
   audio.py       # 音频加载 / 重采样
   transcribe.py  # ByteDance AMT：音频 → MIDI
+  musicbox.py    # 八音盒 AMT：谱峰跟踪（纯音复音乐器）
   tempo.py       # 速度 / 拍号 / 下拍检测
   notation.py    # MIDI → MusicXML（量化 / 左右手 / 调号 / 拼写 / 连音 / tie / 琶音 / 记号）
   pipeline.py    # 串联：音频 → MIDI → MusicXML

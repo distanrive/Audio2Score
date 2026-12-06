@@ -20,6 +20,14 @@ signal toggled(expanded: bool)
 
 @export var expanded := true   # 初始展开状态（在 _ready 中应用）
 
+## 禁用整组：标题栏置灰且不可点击（内容里的控件由调用方自己置灰）。
+## 与本项目其它自绘控件一样，Control 没有 disabled，这里补一个。
+var disabled := false:
+	set(v):
+		disabled = v
+		if _header:
+			_header.disabled = v
+
 var _header: Button
 var _content: VBoxContainer
 var _arrow_down: Texture2D
@@ -61,6 +69,8 @@ func set_expanded(v: bool) -> void:
 
 
 func _on_header_pressed() -> void:
+	if disabled:
+		return
 	set_expanded(not expanded)
 
 

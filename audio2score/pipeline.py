@@ -1,10 +1,11 @@
-"""End-to-end pipeline: audio -> MIDI -> MusicXML."""
+"""End-to-end pipeline: audio -> MIDI -> MusicXML (piano) / MIDI (music box)."""
 
 from pathlib import Path
 
 from . import audio as audio_utils
 from . import tempo as tempo_utils
 from .transcribe import PianoAMT
+from .musicbox import MusicBoxAMT, DEFAULT_NOTE_WHITELIST, DEFAULT_MIN_GAP_SEC
 from .notation import midi_to_musicxml
 
 
@@ -13,23 +14,41 @@ def transcribe_to_score(audio_path, out_dir, *, midi_only=False, musicxml_only=F
                         key_spec=None, hand_split_method="dp", cluster_window=4.0,
                         downbeat_method="madmom", staccato=True, slurs=True,
                         arpeggio=True, accents=False, dynamics=False, ottava=False,
-                        clef_changes=False, octave_clef=False):
+                        clef_changes=False, octave_clef=False, music_box=False,
+                        music_box_notes=DEFAULT_NOTE_WHITELIST,
+                        music_box_min_gap=DEFAULT_MIN_GAP_SEC):
     """Transcribe ``audio_path`` to MIDI and/or MusicXML.
 
-    By default both files are kept. ``midi_only=True`` skips MusicXML;
-    ``musicxml_only=True`` keeps only MusicXML (the intermediate MIDI is
-    deleted). Returns a dict of generated paths plus ``tempo``.
+    Piano mode (default) keeps both MIDI and MusicXML (``midi_only`` /
+    ``musicxml_only`` trim one side); it returns a dict of generated paths plus
+    ``tempo``.
+
+    ``music_box=True`` switches to the partial-tracking AMT in
+    :mod:`audio2score.musicbox` (music boxes / celestas / glockenspiels -- pure
+    tones), and produces **MIDI only** (no MusicXML, no preview): the MIDI is the
+    deliverable, imported into a music-box editor such as FairyMusicBox.
+
+    ``music_box_notes`` is the exact set of playable MIDI notes (a whitelist with
+    gaps, default = the 30-note movement); notes not in it are dropped.
+    ``music_box_min_gap`` merges same-pitch notes starting closer than that many
+    seconds, and note timing is quantized onto a 16th-note grid.
 
     ``downbeat_method`` picks the beat/downbeat tracker: ``"madmom"`` (default,
-    madmom-infer RNN + DBN) or ``"beatthis"`` (CPJKU neural tracker, MIT). On
-    the project's test pieces madmom-infer's downbeats/tempo are more accurate,
-    so it stays the default; ``beatthis`` is available for MIT-clean deployment.
+    madmom-infer RNN + DBN) or ``"beatthis"`` (CPJKU neural tracker, MIT).
     """
     audio_path = Path(audio_path)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = audio_path.stem
     midi_path = out_dir / f"{stem}.mid"
+
+    if music_box:
+        amt_model = MusicBoxAMT(note_whitelist=music_box_notes,
+                                min_gap_sec=music_box_min_gap)
+        res = amt_model.transcribe_file(str(audio_path), str(midi_path), tempo=tempo)
+        # Music box: MIDI is the final product. No MusicXML, no preview.
+        return {"tempo": res["tempo"], "midi": str(midi_path),
+                "time_sig": res.get("time_sig")}
 
     amt_model = PianoAMT(device=device)
     res = amt_model.transcribe_file(str(audio_path), str(midi_path), tempo=tempo)

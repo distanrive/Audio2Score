@@ -47,6 +47,8 @@ var _slurs_sw: Switch
 var _arpeggio_sw: Switch
 var _octave_clef_sw: Switch
 var _extra_sw := {}
+var _music_box_sw: Switch
+var _music_box_hint: Label
 var _auto_preview: Switch
 
 var _start_button: Button
@@ -251,6 +253,30 @@ func _build_input_card() -> Control:
 func _build_params_card() -> Control:
 	var card := TitledGroup.new()
 	card.title = "② 转谱参数"
+
+	# ---- 输出模式：八音盒 ----
+	# 八音盒不是「再加几个记号」，而是换一条完全不同的编配/记谱路径。
+	# 所以开启后本卡其它参数全部停用；值保留着，关掉模式后原样恢复。
+	var mode_row := HBoxContainer.new()
+	var mode_label := Label.new()
+	mode_label.text = "八音盒模式"
+	mode_label.theme_type_variation = "Subtitle"
+	mode_row.add_child(mode_label)
+	var mode_spacer := Control.new()
+	mode_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	mode_row.add_child(mode_spacer)
+	_music_box_sw = Switch.new()
+	_music_box_sw.tooltip_text = "开启后走独立的八音盒编配流程（音域、复音、去钢琴记号等由后端处理）；下面的拍号/调号/左右手/记谱标记全部不生效"
+	_music_box_sw.toggled.connect(func(_on: bool) -> void: _on_params_changed())
+	mode_row.add_child(_music_box_sw)
+	card.content.add_child(mode_row)
+
+	_music_box_hint = Label.new()
+	_music_box_hint.text = "八音盒模式使用独立处理流程：下面的转谱参数已停用，不参与生成。"
+	_music_box_hint.theme_type_variation = "Caption"
+	_music_box_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_music_box_hint.visible = false
+	card.content.add_child(_music_box_hint)
 
 	# ---- 拍号（自动 + 常用） ----
 	_time_sig = OptionButton.new()
@@ -1035,6 +1061,8 @@ func _collect_params() -> Dictionary:
 	args["hand_split_method"] = str(_hand_method.get_item_metadata(_hand_method.selected))
 	args["hand_split"] = int(_hand_split_spin.value)
 	args["cluster_window"] = snappedf(_cluster_spin.value, 0.1)
+	# 八音盒是独立处理路径：仍把 music_box 原样发过去，其它参数即使带着也会被后端忽略。
+	args["music_box"] = _music_box_on()
 	args["staccato"] = _staccato_sw.is_pressed() if _staccato_sw else true
 	args["slurs"] = _slurs_sw.is_pressed() if _slurs_sw else true
 	args["arpeggio"] = _arpeggio_sw.is_pressed() if _arpeggio_sw else true
@@ -1051,10 +1079,16 @@ func _sync_octave_clef_sw() -> void:
 	if _octave_clef_sw == null or not _extra_sw.has("clef_changes"):
 		return
 	var clef_on: bool = _extra_sw["clef_changes"].is_pressed()
-	var busy: bool = _busy_kind != ""
-	_octave_clef_sw.disabled = busy or not clef_on
-	if not clef_on:
+	var locked: bool = _busy_kind != "" or _music_box_on()
+	_octave_clef_sw.disabled = locked or not clef_on
+	# 八音盒模式下只置灰、不改值：关掉模式后用户原来的选择要原样回来。
+	if not clef_on and not _music_box_on():
 		_octave_clef_sw.set_pressed_no_signal(false)
+
+
+## 八音盒模式是否开启（控件还没建好时按关闭处理）。
+func _music_box_on() -> bool:
+	return _music_box_sw != null and _music_box_sw.is_pressed()
 
 
 ## 参数改动：记忆 + 必要时自动「只重新记谱」刷新预览。
@@ -1062,7 +1096,7 @@ func _on_params_changed() -> void:
 	if _loading:
 		return
 	_update_advanced_visibility()
-	_sync_octave_clef_sw()
+	_update_actions()          # 八音盒模式下把所有转谱参数置灰 / 解除置灰
 	_save_config()
 	if _midi_path == "" or _busy_kind != "":
 		return
@@ -1103,6 +1137,8 @@ func _load_config() -> void:
 	_select_option_meta(_hand_method, str(c.get_value(_CFG, "hand_split_method", "dp")))
 	_hand_split_spin.value = float(c.get_value(_CFG, "hand_split", 60))
 	_cluster_spin.value = float(c.get_value(_CFG, "cluster_window", 4.0))
+	if _music_box_sw:
+		_music_box_sw.set_pressed_no_signal(bool(c.get_value(_CFG, "music_box", false)))
 	if _staccato_sw:
 		_staccato_sw.set_pressed_no_signal(bool(c.get_value(_CFG, "staccato", true)))
 	if _slurs_sw:
@@ -1163,6 +1199,8 @@ func _write_config() -> void:
 	c.set_value(_CFG, "hand_split_method", str(_hand_method.get_item_metadata(_hand_method.selected)))
 	c.set_value(_CFG, "hand_split", int(_hand_split_spin.value))
 	c.set_value(_CFG, "cluster_window", snappedf(_cluster_spin.value, 0.1))
+	if _music_box_sw:
+		c.set_value(_CFG, "music_box", _music_box_sw.is_pressed())
 	if _staccato_sw:
 		c.set_value(_CFG, "staccato", _staccato_sw.is_pressed())
 	if _slurs_sw:
@@ -1405,21 +1443,31 @@ func _update_actions() -> void:
 	_open_dir_button.disabled = _out_dir == ""
 	_open_ms_button.disabled = _xml_path == ""
 
-	# 进行中时锁住参数，免得「正在跑的这版」和「界面上的参数」对不上
-	_time_sig.disabled = busy
-	_key_spec.editable = not busy
-	_hand_method.disabled = busy
-	_hand_split_spin.editable = not busy
-	_cluster_spin.editable = not busy
+	# 进行中 / 八音盒模式时锁住参数：前者防止「正在跑的这版」和界面参数对不上，
+	# 后者因为八音盒走完全不同的编配流程，这些参数根本不参与。
+	var locked := busy or _music_box_on()
+	if _music_box_sw:
+		_music_box_sw.disabled = busy
+	_time_sig.disabled = locked
+	_key_spec.editable = not locked
+	_hand_method.disabled = locked
+	_hand_split_spin.editable = not locked
+	_cluster_spin.editable = not locked
 	if _staccato_sw:
-		_staccato_sw.disabled = busy
+		_staccato_sw.disabled = locked
 	if _slurs_sw:
-		_slurs_sw.disabled = busy
+		_slurs_sw.disabled = locked
 	if _arpeggio_sw:
-		_arpeggio_sw.disabled = busy
+		_arpeggio_sw.disabled = locked
 	for key in _extra_sw:
-		_extra_sw[key].disabled = busy
+		_extra_sw[key].disabled = locked
+	if _advanced:
+		_advanced.disabled = locked
+	if _marks:
+		_marks.disabled = locked
 	_auto_preview.disabled = busy
+	if _music_box_hint:
+		_music_box_hint.visible = _music_box_on()
 	_sync_octave_clef_sw()
 
 
