@@ -14,9 +14,11 @@ thresholds for the music-box-specific post-processing below.
 Music-box-specific post-processing (all of it is required, or the MIDI is dirty):
 
   * **Sympathetic resonance** -- striking one tine excites neighbouring tines at
-    low amplitude and short length. Filtered with (a) a global amplitude floor
-    and (b) a *co-occurrence* rule: a peak that sounds together with another peak
-    ``>= RES_DB`` louder is treated as resonance, plus (c) a minimum note length.
+    low amplitude and short length. Filtered with (a) a global amplitude floor,
+    (b) a *co-occurrence* rule (a peak sounding within ``res_win`` of another
+    peak ``>= res_db`` louder is treated as resonance), (c) a *minimum note
+    length*, and (d) an *octave-overtone* rule (a peak exactly one/two octaves
+    above a concurrent note and >= 6 dB quieter is that tine's 2f/4f partial).
   * **Long decay tails** -- a tine keeps ringing after the note has ended. The
     note's offset is taken when its envelope drops ``OFFSET_DB`` below its own
     peak, *not* when the peak finally vanishes.
@@ -28,9 +30,11 @@ Music-box-specific post-processing (all of it is required, or the MIDI is dirty)
     notes, not a continuous range (C3, D3, G3, A3, B3, C4, D4, then a full
     chromatic E4..C6 with the black keys, then D6, E6; the editor labels it in C
     major, black keys as sharps). Notes not on the movement are *deleted*. On/off
-    times are then quantized onto a 16th-note grid and same-pitch re-strikes
-    merged. No transposition, no snapping, no octave folding -- the pitch is kept
-    exactly as transcribed or dropped.
+    times are *soft-quantized* (only notes already near a 16th-note grid line are
+    snapped; arpeggios and rubato keep their real times) and same-pitch
+    re-strikes merged -- a re-struck note is anchored at the envelope *trough*
+    (the actual strike), not the recovery point. No transposition, no octave
+    folding -- the pitch is kept exactly as transcribed or dropped.
 """
 
 import numpy as np
@@ -87,14 +91,15 @@ class MusicBoxAMT:
     """
 
     def __init__(self, *, min_amp_db=-40.0, min_note_db=-30.0, res_db=15.0,
-                 min_note_sec=0.06, offset_db=-25.0, reonset_db=8.0,
+                 res_win=0.15, min_note_sec=0.06, offset_db=-25.0, reonset_db=8.0,
                  fmin=DEFAULT_FMIN, fmax=DEFAULT_FMAX,
                  note_whitelist=DEFAULT_NOTE_WHITELIST,
                  min_gap_sec=DEFAULT_MIN_GAP_SEC, subdiv=DEFAULT_SUBDIV,
-                 key_number=DEFAULT_KEY_NUMBER):
+                 snap_frac=0.2, key_number=DEFAULT_KEY_NUMBER):
         self.min_amp_db = min_amp_db      # peak-detection floor vs global peak
         self.min_note_db = min_note_db    # a *note* must be this loud vs global peak
-        self.res_db = res_db              # resonance: quieter-than-concurrent gate
+        self.res_db = res_db              # resonance: quieter-than-concurrent gate (dB)
+        self.res_win = float(res_win)     # resonance: onset window for that gate (s)
         self.min_note_sec = min_note_sec  # reject sympathetic blips
         self.offset_db = offset_db        # offset when envelope drops this far
         self.reonset_db = reonset_db      # envelope re-attack => new note
@@ -105,6 +110,7 @@ class MusicBoxAMT:
         self.note_whitelist = frozenset(note_whitelist) if note_whitelist else None
         self.min_gap_sec = float(min_gap_sec) if min_gap_sec is not None else None
         self.subdiv = int(subdiv) if subdiv is not None else None
+        self.snap_frac = float(snap_frac)  # soft-quantize: snap if within this fraction of a grid step
         # MIDI key signature (sharps/flats): 0 = C major. The movement's notes are
         # labelled in C major (sharps, no flats), so the meta says C.
         self.key_number = int(key_number)
@@ -119,7 +125,8 @@ class MusicBoxAMT:
         ``<stem>_timesig.txt`` with the detected meter, so the user can set the
         time signature manually in an editor that ignores the MIDI meta.
         """
-        y = audio_utils.resample(y, sr)
+        y = audio_utils.resample(y, sr)   # -> TARGET_SR (16 kHz)
+        sr = audio_utils.TARGET_SR
         if y.ndim > 1:
             y = y.mean(axis=0)
 
@@ -152,7 +159,8 @@ class MusicBoxAMT:
                                              self.reonset_db, self.min_note_sec,
                                              self.fmin, self.fmax))
 
-        note_events = _finalize(candidates, global_peak, self.min_note_db, self.res_db)
+        note_events = _finalize(candidates, global_peak, self.min_note_db,
+                                self.res_db, self.res_win)
 
         # tempo from the *raw* onsets, before quantization snaps them to a grid.
         onsets = [e["onset_time"] for e in note_events]
@@ -160,7 +168,8 @@ class MusicBoxAMT:
             tempo_utils.estimate_tempo(y, sr, onsets) if onsets else 120.0)
 
         note_events = _postprocess(note_events, self.note_whitelist,
-                                   self.min_gap_sec, bpm, self.subdiv)
+                                   self.min_gap_sec, bpm, self.subdiv,
+                                   self.snap_frac)
 
         numerator = denominator = 4
         if midi_path is not None:
@@ -334,7 +343,11 @@ def _segment_track(track, mag, times, sr, offset_db, reonset_db, min_note_sec,
                     seg_peak = float(env[onset:trough + 1].max())
                     if (trough - onset + 1) * HOP / sr >= min_note_sec:
                         notes.append((onset, trough, seg_peak))
-                    onset = i
+                    # the re-strike happens at the dip's *trough*, not at the
+                    # recovery point (which is reonset_db above it and arrives
+                    # many frames later). Anchoring to the trough keeps re-struck
+                    # repeated notes on time instead of ~50-70ms late.
+                    onset = trough
                     peak = v
                     trough = None
             i += 1
@@ -360,13 +373,13 @@ def _velocity(peak, global_peak):
     return int(round(float(np.clip(vel, 40.0, 127.0))))
 
 
-def _postprocess(events, note_whitelist, min_gap_sec, bpm, subdiv):
+def _postprocess(events, note_whitelist, min_gap_sec, bpm, subdiv, snap_frac=0.2):
     """Fit raw note events to the music-box movement before writing the MIDI.
 
     The playable set is a *whitelist of MIDI notes* (with gaps), so a note is kept
     only if its pitch is in ``note_whitelist``. Anything else is *deleted* (never
-    folded to a nearby note, never re-pitched). On/off times are then quantized
-    onto a grid and close re-strikes merged.
+    folded to a nearby note, never re-pitched). On/off times are then soft-
+    quantized onto a grid and close re-strikes merged.
     """
     if not events:
         return events
@@ -378,28 +391,35 @@ def _postprocess(events, note_whitelist, min_gap_sec, bpm, subdiv):
             continue                      # not on the movement -> delete
         out.append(dict(e))
 
-    out = _quantize(out, bpm, subdiv)
+    out = _quantize(out, bpm, subdiv, snap_frac)
     return _merge_close_notes(out, min_gap_sec)
 
 
-def _quantize(events, bpm, subdiv):
-    """Snap note on/off times to a ``subdiv``-steps-per-quarter grid at ``bpm``.
+def _quantize(events, bpm, subdiv, snap_frac=0.2):
+    """Soft-quantize note on/off times to a ``subdiv``-steps-per-quarter grid.
 
-    The grid is anchored to the earliest onset (so a leading silence does not
-    shift every note off the beat). Offsets are clamped to at least one grid step
-    and to the next onset, so a held note never overlaps what follows it.
+    Only notes whose onset is already within ``snap_frac`` of a grid step are
+    snapped; everything else keeps its raw time. Music boxes play arpeggios
+    (rolled chords) and rubato that are legitimately *off* the grid, so hard-
+    snapping all notes corrupts them. The grid is anchored to the earliest onset.
     """
     if not events or not bpm or subdiv is None:
         return events
     grid = (60.0 / bpm) / subdiv
     t0 = min(e["onset_time"] for e in events)
+    tol = snap_frac * grid
 
     out = []
     for e in events:
-        on = round((e["onset_time"] - t0) / grid) * grid + t0
-        off = round((e["offset_time"] - t0) / grid) * grid + t0
-        if off - on < grid:
-            off = on + grid
+        on = e["onset_time"]
+        off = e["offset_time"]
+        k = round((on - t0) / grid)
+        snap = k * grid + t0
+        if abs(snap - on) <= tol:
+            on = snap
+            off = round((e["offset_time"] - t0) / grid) * grid + t0
+            if off - on < grid:
+                off = on + grid
         out.append(dict(e, onset_time=round(on, 4), offset_time=round(off, 4)))
 
     # never overrun the next onset (keep the earlier note from overlapping)
@@ -431,13 +451,14 @@ def _merge_close_notes(events, min_gap_sec):
     return merged
 
 
-def _finalize(candidates, global_peak, min_note_db, res_db):
+def _finalize(candidates, global_peak, min_note_db, res_db, res_win=0.15):
     """Apply the note-level amplitude gate + resonance gate and build note dicts."""
     if not candidates:
         return []
     note_floor = 10 ** (min_note_db / 20.0) * global_peak
     res_lin = 10 ** (res_db / 20.0)
-    align_win = 0.06          # co-struck tines share an onset within ~4 frames
+    oct_lin = 10 ** (6.0 / 20.0)   # octave overtone: drop if 6 dB quieter than the fundamental
+    align_win = float(res_win)    # onset window for the quieter-than-concurrent gate
 
     cands = sorted(candidates, key=lambda c: c[0])
     n = len(cands)
@@ -449,12 +470,20 @@ def _finalize(candidates, global_peak, min_note_db, res_db):
         # sympathetic resonance: a peak sounding at (nearly) the same time as a
         # peak >= res_db louder is the quieter tine being excited, not a struck note.
         concurrent = 0.0
-        for j, (o2, e2, _m2, p2, _f2) in enumerate(cands):
+        oct_below = 0.0
+        for j, (o2, e2, m2, p2, _f2) in enumerate(cands):
             if j == i:
                 continue
-            if abs(o2 - onset) <= align_win and p2 > concurrent:
-                concurrent = p2
+            if abs(o2 - onset) <= align_win:
+                if p2 > concurrent:
+                    concurrent = p2
+                # octave overtone: track the loudest note exactly one/two octaves
+                # below this one (the tine rings its 2f/4f partial).
+                if m2 in (midi - 12, midi - 24) and p2 > oct_below:
+                    oct_below = p2
         if concurrent > 0.0 and peak * res_lin < concurrent:
+            keep[i] = False
+        elif oct_below > 0.0 and peak * oct_lin < oct_below:
             keep[i] = False
 
     events = []
