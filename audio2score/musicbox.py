@@ -30,11 +30,10 @@ Music-box-specific post-processing (all of it is required, or the MIDI is dirty)
     notes, not a continuous range (C3, D3, G3, A3, B3, C4, D4, then a full
     chromatic E4..C6 with the black keys, then D6, E6; the editor labels it in C
     major, black keys as sharps). Notes not on the movement are *deleted*. On/off
-    times are *soft-quantized* (only notes already near a 16th-note grid line are
-    snapped; arpeggios and rubato keep their real times) and same-pitch
-    re-strikes merged -- a re-struck note is anchored at the envelope *trough*
-    (the actual strike), not the recovery point. No transposition, no octave
-    folding -- the pitch is kept exactly as transcribed or dropped.
+    times are then quantized onto a 16th-note grid and same-pitch re-strikes
+    merged -- a re-struck note is anchored at the envelope *trough* (the actual
+    strike), not the recovery point. No transposition, no octave folding -- the
+    pitch is kept exactly as transcribed or dropped.
 """
 
 import numpy as np
@@ -95,7 +94,7 @@ class MusicBoxAMT:
                  fmin=DEFAULT_FMIN, fmax=DEFAULT_FMAX,
                  note_whitelist=DEFAULT_NOTE_WHITELIST,
                  min_gap_sec=DEFAULT_MIN_GAP_SEC, subdiv=DEFAULT_SUBDIV,
-                 snap_frac=0.2, key_number=DEFAULT_KEY_NUMBER):
+                 key_number=DEFAULT_KEY_NUMBER):
         self.min_amp_db = min_amp_db      # peak-detection floor vs global peak
         self.min_note_db = min_note_db    # a *note* must be this loud vs global peak
         self.res_db = res_db              # resonance: quieter-than-concurrent gate (dB)
@@ -110,7 +109,6 @@ class MusicBoxAMT:
         self.note_whitelist = frozenset(note_whitelist) if note_whitelist else None
         self.min_gap_sec = float(min_gap_sec) if min_gap_sec is not None else None
         self.subdiv = int(subdiv) if subdiv is not None else None
-        self.snap_frac = float(snap_frac)  # soft-quantize: snap if within this fraction of a grid step
         # MIDI key signature (sharps/flats): 0 = C major. The movement's notes are
         # labelled in C major (sharps, no flats), so the meta says C.
         self.key_number = int(key_number)
@@ -168,8 +166,7 @@ class MusicBoxAMT:
             tempo_utils.estimate_tempo(y, sr, onsets) if onsets else 120.0)
 
         note_events = _postprocess(note_events, self.note_whitelist,
-                                   self.min_gap_sec, bpm, self.subdiv,
-                                   self.snap_frac)
+                                   self.min_gap_sec, bpm, self.subdiv)
 
         numerator = denominator = 4
         if midi_path is not None:
@@ -373,13 +370,13 @@ def _velocity(peak, global_peak):
     return int(round(float(np.clip(vel, 40.0, 127.0))))
 
 
-def _postprocess(events, note_whitelist, min_gap_sec, bpm, subdiv, snap_frac=0.2):
+def _postprocess(events, note_whitelist, min_gap_sec, bpm, subdiv):
     """Fit raw note events to the music-box movement before writing the MIDI.
 
     The playable set is a *whitelist of MIDI notes* (with gaps), so a note is kept
     only if its pitch is in ``note_whitelist``. Anything else is *deleted* (never
-    folded to a nearby note, never re-pitched). On/off times are then soft-
-    quantized onto a grid and close re-strikes merged.
+    folded to a nearby note, never re-pitched). On/off times are then quantized
+    onto a grid and close re-strikes merged.
     """
     if not events:
         return events
@@ -391,35 +388,28 @@ def _postprocess(events, note_whitelist, min_gap_sec, bpm, subdiv, snap_frac=0.2
             continue                      # not on the movement -> delete
         out.append(dict(e))
 
-    out = _quantize(out, bpm, subdiv, snap_frac)
+    out = _quantize(out, bpm, subdiv)
     return _merge_close_notes(out, min_gap_sec)
 
 
-def _quantize(events, bpm, subdiv, snap_frac=0.2):
-    """Soft-quantize note on/off times to a ``subdiv``-steps-per-quarter grid.
+def _quantize(events, bpm, subdiv):
+    """Snap note on/off times to a ``subdiv``-steps-per-quarter grid at ``bpm``.
 
-    Only notes whose onset is already within ``snap_frac`` of a grid step are
-    snapped; everything else keeps its raw time. Music boxes play arpeggios
-    (rolled chords) and rubato that are legitimately *off* the grid, so hard-
-    snapping all notes corrupts them. The grid is anchored to the earliest onset.
+    The grid is anchored to the earliest onset (so a leading silence does not
+    shift every note off the beat). Offsets are clamped to at least one grid step
+    and to the next onset, so a held note never overlaps what follows it.
     """
     if not events or not bpm or subdiv is None:
         return events
     grid = (60.0 / bpm) / subdiv
     t0 = min(e["onset_time"] for e in events)
-    tol = snap_frac * grid
 
     out = []
     for e in events:
-        on = e["onset_time"]
-        off = e["offset_time"]
-        k = round((on - t0) / grid)
-        snap = k * grid + t0
-        if abs(snap - on) <= tol:
-            on = snap
-            off = round((e["offset_time"] - t0) / grid) * grid + t0
-            if off - on < grid:
-                off = on + grid
+        on = round((e["onset_time"] - t0) / grid) * grid + t0
+        off = round((e["offset_time"] - t0) / grid) * grid + t0
+        if off - on < grid:
+            off = on + grid
         out.append(dict(e, onset_time=round(on, 4), offset_time=round(off, 4)))
 
     # never overrun the next onset (keep the earlier note from overlapping)
